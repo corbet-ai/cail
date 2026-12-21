@@ -367,7 +367,8 @@ fn table_line(row: &Row) -> String {
     };
     let mut landed_cost = or_dash(r.cost_per_landed_when_started_here, 4);
     if r.cost_per_landed_when_started_here_incomplete {
-        landed_cost.push_str("(incomplete)");
+        let left_out = r.closed_pieces_cost_unknown_started_here;
+        landed_cost.push_str(&format!("(incomplete,left_out={left_out})"));
     }
     format!(
         "{} {} {} {} {} {} {:.1} {} {} {} {} {} {} {:.2} {} {} {}",

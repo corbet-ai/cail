@@ -201,6 +201,6 @@ fn the_printed_report_marks_an_incomplete_figure_and_shows_both_counts() {
         header.ends_with("cost_per_landed rounds lessons never_landed unbound_verdicts"),
         "{header}"
     );
-    assert!(line.contains(" 1.0000(incomplete) "), "{line}");
+    assert!(line.contains(" 1.0000(incomplete,left_out=1) "), "{line}");
     assert!(line.ends_with(" 0 1 1"), "{line}");
 }
