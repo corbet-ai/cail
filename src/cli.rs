@@ -35,6 +35,17 @@ pub enum LearnCommand {
     /// With --json, no qualifying offer prints `null`; the human output prints
     /// `no proven offer yet for kind <kind>`. Both exit 0.
     Suggest(SuggestArgs),
+    /// Name a cheaper proven offer to retry a failed offer on
+    ///
+    /// The failed offer's own best-known cost per landed order is the bar
+    /// (under the same --kind/--tier filter); only a candidate strictly cheaper
+    /// than that bar qualifies, and the failed offer itself is never returned.
+    /// When the failed offer has no row, or its cost is unknown, any proven
+    /// candidate qualifies. Ties go to fewer attempts, then to the
+    /// lexicographically smallest offer, as in `suggest`. With --json, nothing
+    /// qualifying prints `null`; the human output prints
+    /// `no cheaper proven offer for kind <kind> from <offer>`. Both exit 0.
+    Escalate(EscalateArgs),
     /// Add a lesson to the journal
     Add(AddArgs),
     /// List lessons from the journal
@@ -83,6 +94,37 @@ pub struct SuggestArgs {
     #[arg(long)]
     pub tier: Option<String>,
     /// Minimum landed count before suggesting
+    #[arg(long, default_value_t = 1)]
+    pub min_landed: u64,
+    /// Emit JSON output
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, clap::Args)]
+pub struct EscalateArgs {
+    /// Path to the runs journal
+    #[arg(long, default_value = "u/runs.jsonl")]
+    pub runs: PathBuf,
+    /// Path to the results journal
+    #[arg(long, default_value = "b/results.jsonl")]
+    pub results: PathBuf,
+    /// Path to the events journal with LAND/FIX verdicts
+    #[arg(long, default_value = "u/events.jsonl")]
+    pub events: PathBuf,
+    /// Path to the lesson journal (validated)
+    #[arg(long, default_value = "lessons.jsonl")]
+    pub lessons: PathBuf,
+    /// Kind the failed offer belongs to
+    #[arg(long)]
+    pub kind: String,
+    /// Tier to stay within
+    #[arg(long)]
+    pub tier: Option<String>,
+    /// Offer that failed and should be retried elsewhere
+    #[arg(long)]
+    pub failed_offer: String,
+    /// Minimum landed count before an offer is proven
     #[arg(long, default_value_t = 1)]
     pub min_landed: u64,
     /// Emit JSON output
@@ -149,6 +191,7 @@ fn run_learn(args: LearnArgs) -> ExitCode {
     match args.command {
         LearnCommand::Report(report_args) => run_report(report_args),
         LearnCommand::Suggest(suggest_args) => run_suggest(suggest_args),
+        LearnCommand::Escalate(escalate_args) => run_escalate(escalate_args),
         LearnCommand::Add(add_args) => run_add(add_args),
         LearnCommand::List(list_args) => run_list(list_args),
         LearnCommand::Verify(verify_args) => run_verify(verify_args),
@@ -354,6 +397,76 @@ fn run_suggest(args: SuggestArgs) -> ExitCode {
                 );
             }
             None => println!("no proven offer yet for kind {}", args.kind),
+        }
+    }
+    ExitCode::SUCCESS
+}
+
+fn run_escalate(args: EscalateArgs) -> ExitCode {
+    // --lessons is validated (a malformed journal fails the command) but
+    // does not affect the choice.
+    if let Err(err) = crate::lessons::load(&args.lessons) {
+        eprintln!("{err:#}");
+        return ExitCode::from(1);
+    }
+    let rows = match crate::report::summarize_with_events(&args.runs, &args.results, &args.events) {
+        Ok(rows) => rows,
+        Err(err) => {
+            eprintln!("{err:#}");
+            return ExitCode::from(1);
+        }
+    };
+    let min_landed = usize::try_from(args.min_landed).unwrap_or(usize::MAX);
+    let escalation = match crate::suggest::escalate(
+        &rows,
+        &args.kind,
+        args.tier.as_deref(),
+        &args.failed_offer,
+        min_landed,
+    ) {
+        Ok(escalation) => escalation,
+        Err(err) => {
+            eprintln!("{err:#}");
+            return ExitCode::from(1);
+        }
+    };
+    if args.json {
+        match escalation {
+            Some(e) => {
+                let value = serde_json::json!({
+                    "kind": e.kind,
+                    "tier": e.tier,
+                    "from": e.from,
+                    "offer": e.offer,
+                    "cost_per_landed_order": e.cost_per_landed_order,
+                    "landed_orders": e.landed_orders,
+                    "first_pass_rate": e.first_pass_rate,
+                });
+                match serde_json::to_string_pretty(&value) {
+                    Ok(text) => println!("{text}"),
+                    Err(err) => {
+                        eprintln!("{err:#}");
+                        return ExitCode::from(1);
+                    }
+                }
+            }
+            None => println!("null"),
+        }
+    } else {
+        match escalation {
+            Some(e) => {
+                let rate = e
+                    .first_pass_rate
+                    .map_or_else(|| "-".to_string(), |v| format!("{v:.1}%"));
+                println!(
+                    "escalate kind={} tier={} from={} to={} cost_per_landed_order={:.4} landed={} first_pass_rate={}",
+                    e.kind, e.tier, e.from, e.offer, e.cost_per_landed_order, e.landed_orders, rate
+                );
+            }
+            None => println!(
+                "no cheaper proven offer for kind {} from {}",
+                args.kind, args.failed_offer
+            ),
         }
     }
     ExitCode::SUCCESS
