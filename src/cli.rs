@@ -27,7 +27,13 @@ pub struct LearnArgs {
 pub enum LearnCommand {
     /// Report cost per accepted result per kind, tier, and offer
     Report(ReportArgs),
-    /// Suggest a lesson from repeated gate failures
+    /// Suggest the cheapest proven offer for a kind (and optional tier)
+    ///
+    /// An offer is proven once it has at least --min-landed landed orders and a
+    /// known cost per landed order. The cheapest such offer is named, with ties
+    /// going to fewer attempts, then to the lexicographically smallest offer.
+    /// With --json, no qualifying offer prints `null`; the human output prints
+    /// `no proven offer yet for kind <kind>`. Both exit 0.
     Suggest(SuggestArgs),
     /// Add a lesson to the journal
     Add(AddArgs),
@@ -45,10 +51,10 @@ pub struct ReportArgs {
     /// Path to the results journal
     #[arg(long, default_value = "b/results.jsonl")]
     pub results: PathBuf,
-    /// Path to the events journal (accepted, currently ignored; verdict columns are planned)
+    /// Path to the events journal with LAND/FIX verdicts
     #[arg(long, default_value = "u/events.jsonl")]
     pub events: PathBuf,
-    /// Path to the lesson journal (accepted, currently ignored)
+    /// Path to the lesson journal (accepted and ignored until the lesson slice)
     #[arg(long, default_value = "lessons.jsonl")]
     pub lessons: PathBuf,
     /// Emit JSON output
@@ -64,10 +70,10 @@ pub struct SuggestArgs {
     /// Path to the results journal
     #[arg(long, default_value = "b/results.jsonl")]
     pub results: PathBuf,
-    /// Path to the events journal
+    /// Path to the events journal with LAND/FIX verdicts
     #[arg(long, default_value = "u/events.jsonl")]
     pub events: PathBuf,
-    /// Path to the lesson journal
+    /// Path to the lesson journal (accepted and ignored until the lesson slice)
     #[arg(long, default_value = "lessons.jsonl")]
     pub lessons: PathBuf,
     /// Kind to suggest for
@@ -142,10 +148,8 @@ pub fn run() -> ExitCode {
 fn run_learn(args: LearnArgs) -> ExitCode {
     match args.command {
         LearnCommand::Report(report_args) => run_report(report_args),
-        LearnCommand::Suggest(_)
-        | LearnCommand::Add(_)
-        | LearnCommand::List(_)
-        | LearnCommand::Verify(_) => {
+        LearnCommand::Suggest(suggest_args) => run_suggest(suggest_args),
+        LearnCommand::Add(_) | LearnCommand::List(_) | LearnCommand::Verify(_) => {
             eprintln!("not implemented yet");
             ExitCode::from(2)
         }
@@ -153,8 +157,8 @@ fn run_learn(args: LearnArgs) -> ExitCode {
 }
 
 fn run_report(args: ReportArgs) -> ExitCode {
-    // --events and --lessons are accepted and ignored in this slice.
-    let rows = match crate::report::summarize(&args.runs, &args.results) {
+    // --lessons is accepted and ignored until the lesson slice.
+    let rows = match crate::report::summarize_with_events(&args.runs, &args.results, &args.events) {
         Ok(rows) => rows,
         Err(err) => {
             eprintln!("{err:#}");
@@ -170,7 +174,9 @@ fn run_report(args: ReportArgs) -> ExitCode {
             }
         }
     } else {
-        println!("kind tier offer attempts passed first_pass_rate median_s cost_per_passed_gate");
+        println!(
+            "kind tier offer attempts passed first_pass_rate median_s cost_per_passed_gate landed cost_per_landed_order rounds"
+        );
         for row in &rows {
             let rate = row
                 .first_pass_rate
@@ -178,8 +184,11 @@ fn run_report(args: ReportArgs) -> ExitCode {
             let cost = row
                 .cost_per_passed_gate
                 .map_or_else(|| "-".to_string(), |v| format!("{v:.4}"));
+            let landed_cost = row
+                .cost_per_landed_order
+                .map_or_else(|| "-".to_string(), |v| format!("{v:.4}"));
             println!(
-                "{} {} {} {} {} {} {:.1} {}",
+                "{} {} {} {} {} {} {:.1} {} {} {} {:.2}",
                 row.kind,
                 row.tier,
                 row.offer,
@@ -187,8 +196,60 @@ fn run_report(args: ReportArgs) -> ExitCode {
                 row.total_passed,
                 rate,
                 row.median_seconds,
-                cost
+                cost,
+                row.landed_orders,
+                landed_cost,
+                row.review_rounds_per_order
             );
+        }
+    }
+    ExitCode::SUCCESS
+}
+
+fn run_suggest(args: SuggestArgs) -> ExitCode {
+    // --lessons is accepted and ignored until the lesson slice.
+    let rows = match crate::report::summarize_with_events(&args.runs, &args.results, &args.events) {
+        Ok(rows) => rows,
+        Err(err) => {
+            eprintln!("{err:#}");
+            return ExitCode::from(1);
+        }
+    };
+    let min_landed = usize::try_from(args.min_landed).unwrap_or(usize::MAX);
+    let suggestion = crate::suggest::suggest(&rows, &args.kind, args.tier.as_deref(), min_landed);
+    if args.json {
+        match suggestion {
+            Some(s) => {
+                let value = serde_json::json!({
+                    "kind": s.kind,
+                    "tier": s.tier,
+                    "offer": s.offer,
+                    "cost_per_landed_order": s.cost_per_landed_order,
+                    "landed_orders": s.landed_orders,
+                    "first_pass_rate": s.first_pass_rate,
+                });
+                match serde_json::to_string_pretty(&value) {
+                    Ok(text) => println!("{text}"),
+                    Err(err) => {
+                        eprintln!("{err:#}");
+                        return ExitCode::from(1);
+                    }
+                }
+            }
+            None => println!("null"),
+        }
+    } else {
+        match suggestion {
+            Some(s) => {
+                let rate = s
+                    .first_pass_rate
+                    .map_or_else(|| "-".to_string(), |v| format!("{v:.1}%"));
+                println!(
+                    "suggest kind={} tier={} offer={} cost_per_landed_order={:.4} landed={} first_pass_rate={}",
+                    s.kind, s.tier, s.offer, s.cost_per_landed_order, s.landed_orders, rate
+                );
+            }
+            None => println!("no proven offer yet for kind {}", args.kind),
         }
     }
     ExitCode::SUCCESS

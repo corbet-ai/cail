@@ -1,9 +1,13 @@
-//! Per-kind, tier, and offer attempt rows over the run and eval journals.
+//! Per-kind, tier, and offer attempt rows over the run and eval journals,
+//! joined with reviewer verdicts from the events journal.
 //!
 //! Reads are read-only: missing files yield no entries, and a malformed
 //! line errors with its path and line number. In-flight intent lines
 //! collapse with their completed twin, `start_failed` lines are excluded
 //! from every count, and a `null` cost is unknown (never summed as 0.0).
+//! Each order is attributed to its winning attempt's offer, its latest
+//! verdict (max `ts`, ties by file order) decides whether it landed, and a
+//! `null` attempt cost makes the order's total cost incomplete.
 
 use std::collections::{BTreeMap, HashSet};
 use std::path::Path;
@@ -35,9 +39,9 @@ struct Entry {
     attempt: Option<u8>,
     pass: bool,
     seconds: f64,
-    // Retained for the verdict join in the next slice; unused until then.
+    /// True on the attempt `cai` selected for the order; it attributes the
+    /// order (and its verdicts) to this offer.
     #[serde(default)]
-    #[allow(dead_code)]
     winner: bool,
     #[serde(default)]
     inflight: bool,
@@ -65,6 +69,64 @@ pub struct SummaryRow {
     pub cost_known_attempts: usize,
     /// Mean reported cost per gate-passing attempt; `None` when no pass reported a cost.
     pub cost_per_passed_gate: Option<f64>,
+    /// Orders attributed to this offer whose latest verdict is `LAND`.
+    pub landed_orders: usize,
+    /// Mean total order cost over landed orders with complete cost; `None`
+    /// when no landed order has a complete cost.
+    pub cost_per_landed_order: Option<f64>,
+    /// Verdict events (`LAND` and `FIX`) per order, averaged over this
+    /// offer's orders; `0.0` when it has no orders.
+    pub review_rounds_per_order: f64,
+}
+
+/// A reviewer verdict on one order: `LAND` (accepted) or `FIX` (another
+/// round needed). The line format of `u/events.jsonl`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VerdictEvent {
+    pub order_id: String,
+    pub verdict: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub by: String,
+    pub ts: u64,
+}
+
+impl VerdictEvent {
+    /// Validate one verdict: a non-empty order id and a `LAND`/`FIX` verdict.
+    pub fn new(order_id: &str, verdict: &str, by: &str, ts: u64) -> Result<Self> {
+        if order_id.trim().is_empty() {
+            anyhow::bail!("verdict order id must not be empty");
+        }
+        if verdict != "LAND" && verdict != "FIX" {
+            anyhow::bail!("verdict must be LAND or FIX, got {verdict:?}");
+        }
+        Ok(Self {
+            order_id: order_id.to_owned(),
+            verdict: verdict.to_owned(),
+            by: by.to_owned(),
+            ts,
+        })
+    }
+}
+
+/// Read verdict events from `path`; a missing file is an empty list.
+pub fn read_verdicts(path: &Path) -> Result<Vec<VerdictEvent>> {
+    if !path.exists() {
+        return Ok(Vec::new());
+    }
+    let text =
+        std::fs::read_to_string(path).with_context(|| format!("cannot read {}", path.display()))?;
+    let mut out = Vec::new();
+    for (idx, line) in text.lines().enumerate() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let event: VerdictEvent = serde_json::from_str(trimmed)
+            .with_context(|| format!("{}:{}: malformed JSON line", path.display(), idx + 1))?;
+        VerdictEvent::new(&event.order_id, &event.verdict, &event.by, event.ts)?;
+        out.push(event);
+    }
+    Ok(out)
 }
 
 fn read_jsonl(path: &Path, out: &mut Vec<Entry>) -> Result<()> {
@@ -122,17 +184,31 @@ fn entry_offer_key(e: &Entry) -> String {
         })
 }
 
-/// Aggregate `runs` and `results` by `(kind, tier, offer)`.
+/// Aggregate `runs` and `results` by `(kind, tier, offer)`, joining the
+/// `LAND`/`FIX` verdicts in `events` (which may be missing).
 ///
 /// In-flight intent lines collapse with the completed line of the same
 /// `(order_id, attempt, offer)`; a lone in-flight line counts once.
 /// `start_failed` lines never shadow a completed line and are excluded
 /// from every count. First-pass rate is scoped to `attempt == 1` only
 /// (eval rows without `attempt` count as attempt 1).
-pub fn summarize(runs: &Path, results: &Path) -> Result<Vec<SummaryRow>> {
+///
+/// Order join: an order is attributed to its winning attempt's offer,
+/// else the first-seen non-`start_failed` offer. Its total cost sums the
+/// completed attempts' reported costs and is incomplete when any of them
+/// reported none (`null` is never summed as `0.0`). The latest verdict
+/// (max `ts`, ties by file order) decides landed, so a later `FIX`
+/// overrides an earlier `LAND`. Landed counts, landed cost, and review
+/// rounds attach to the attributed offer.
+pub fn summarize_with_events(
+    runs: &Path,
+    results: &Path,
+    events: &Path,
+) -> Result<Vec<SummaryRow>> {
     let mut raw_entries = Vec::new();
     read_jsonl(runs, &mut raw_entries)?;
     read_jsonl(results, &mut raw_entries)?;
+    let verdicts = read_verdicts(events)?;
 
     let has_completed: HashSet<(String, u8, String)> = raw_entries
         .iter()
@@ -157,6 +233,74 @@ pub fn summarize(runs: &Path, results: &Path) -> Result<Vec<SummaryRow>> {
                 }))
         })
         .collect();
+
+    /// Per-order join state: attributed offer, summed known cost, whether any
+    /// completed attempt reported no cost, verdict rounds, and latest verdict.
+    #[derive(Default)]
+    struct OrderAgg {
+        offer: String,
+        cost: Option<f64>,
+        cost_incomplete: bool,
+        rounds: usize,
+        landed: bool,
+    }
+    let mut orders: BTreeMap<String, OrderAgg> = BTreeMap::new();
+    for e in &entries {
+        let Some(order_id) = e.order_id.as_deref().filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        let agg = orders.entry(order_id.to_owned()).or_default();
+        // The winning attempt's offer attributes the order; otherwise the
+        // first-seen non-start_failed offer stands.
+        if e.winner || (agg.offer.is_empty() && !is_start_failed(e)) {
+            agg.offer = entry_offer_key(e);
+        }
+        if !is_start_failed(e) && !e.inflight {
+            match e.cost {
+                Some(c) => agg.cost = Some(agg.cost.unwrap_or(0.0) + c),
+                None => agg.cost_incomplete = true,
+            }
+        }
+    }
+    // Latest verdict per order (max ts; ties broken by file order) decides
+    // landed: a later FIX overrides an earlier LAND.
+    let mut latest: BTreeMap<String, (u64, usize, bool)> = BTreeMap::new();
+    for (idx, v) in verdicts.iter().enumerate() {
+        let slot = latest.entry(v.order_id.clone()).or_insert((0, 0, false));
+        if (v.ts, idx) >= (slot.0, slot.1) {
+            *slot = (v.ts, idx, v.verdict == "LAND");
+        }
+    }
+    for v in &verdicts {
+        orders.entry(v.order_id.clone()).or_default().rounds += 1;
+    }
+    for (order_id, (_, _, landed)) in &latest {
+        orders.entry(order_id.clone()).or_default().landed = *landed;
+    }
+
+    // Attach order-level verdict aggregates to the attributed offer:
+    // (landed orders, summed complete cost, cost-known landed orders) and
+    // (verdict rounds, orders) for review rounds per order.
+    let mut landed_by_offer: BTreeMap<String, (usize, f64, usize)> = BTreeMap::new();
+    let mut rounds_by_offer: BTreeMap<String, (usize, usize)> = BTreeMap::new();
+    for agg in orders.values() {
+        if agg.offer.is_empty() {
+            continue;
+        }
+        let r = rounds_by_offer.entry(agg.offer.clone()).or_default();
+        r.0 += agg.rounds;
+        r.1 += 1;
+        if agg.landed {
+            let l = landed_by_offer.entry(agg.offer.clone()).or_default();
+            l.0 += 1;
+            if !agg.cost_incomplete
+                && let Some(c) = agg.cost
+            {
+                l.1 += c;
+                l.2 += 1;
+            }
+        }
+    }
 
     #[derive(Default)]
     struct Acc {
@@ -220,25 +364,42 @@ pub fn summarize(runs: &Path, results: &Path) -> Result<Vec<SummaryRow>> {
 
     Ok(groups
         .into_iter()
-        .map(|((kind, tier, offer), acc)| SummaryRow {
-            kind,
-            tier,
-            offer,
-            account: acc.account,
-            model: acc.model,
-            attempts: acc.attempts,
-            total_passed: acc.total_passed,
-            first_attempts: acc.first_attempts,
-            first_passes: acc.first_passes,
-            first_pass_rate: (acc.first_attempts > 0)
-                .then(|| (acc.first_passes as f64 / acc.first_attempts as f64) * 100.0),
-            median_seconds: median(acc.secs),
-            total_cost: (acc.cost_known > 0).then_some(acc.cost_sum),
-            cost_known_attempts: acc.cost_known,
-            cost_per_passed_gate: (acc.passed_cost_known > 0)
-                .then(|| acc.passed_cost_sum / acc.passed_cost_known as f64),
+        .map(|((kind, tier, offer), acc)| {
+            let landed = landed_by_offer.get(&offer).copied().unwrap_or_default();
+            let rounds = rounds_by_offer.get(&offer).copied().unwrap_or_default();
+            SummaryRow {
+                kind,
+                tier,
+                offer,
+                account: acc.account,
+                model: acc.model,
+                attempts: acc.attempts,
+                total_passed: acc.total_passed,
+                first_attempts: acc.first_attempts,
+                first_passes: acc.first_passes,
+                first_pass_rate: (acc.first_attempts > 0)
+                    .then(|| (acc.first_passes as f64 / acc.first_attempts as f64) * 100.0),
+                median_seconds: median(acc.secs),
+                total_cost: (acc.cost_known > 0).then_some(acc.cost_sum),
+                cost_known_attempts: acc.cost_known,
+                cost_per_passed_gate: (acc.passed_cost_known > 0)
+                    .then(|| acc.passed_cost_sum / acc.passed_cost_known as f64),
+                landed_orders: landed.0,
+                cost_per_landed_order: (landed.2 > 0).then(|| landed.1 / landed.2 as f64),
+                review_rounds_per_order: if rounds.1 > 0 {
+                    rounds.0 as f64 / rounds.1 as f64
+                } else {
+                    0.0
+                },
+            }
         })
         .collect())
+}
+
+/// Summary without verdict events: every row has zero landed orders and no
+/// landed cost, as when the events journal is missing.
+pub fn summarize(runs: &Path, results: &Path) -> Result<Vec<SummaryRow>> {
+    summarize_with_events(runs, results, Path::new(""))
 }
 
 #[cfg(test)]
@@ -349,6 +510,127 @@ mod tests {
         )
         .unwrap();
         assert!(rows.is_empty(), "{rows:?}");
+    }
+
+    #[test]
+    fn verdict_event_validation_rejects_empty_order_and_unknown_verdict() {
+        assert!(VerdictEvent::new("o-1", "LAND", "", 1).is_ok());
+        assert!(VerdictEvent::new("", "LAND", "", 1).is_err());
+        assert!(VerdictEvent::new("o-1", "MAYBE", "", 1).is_err());
+        // `by` defaults to empty when the line omits it.
+        let event: VerdictEvent =
+            serde_json::from_str(r#"{"order_id":"o-1","verdict":"FIX","ts":3}"#)
+                .expect("parse verdict");
+        assert_eq!(event.by, "");
+    }
+
+    #[test]
+    fn latest_verdict_wins_and_equal_ts_breaks_by_file_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let runs = dir.path().join("runs.jsonl");
+        let events = dir.path().join("events.jsonl");
+        let missing = dir.path().join("missing.jsonl");
+        write_lines(
+            &runs,
+            &[
+                r#"{"kind":"act","tier":"fast","account":"acc","offer":"acc/m1/a1","order_id":"o-fix-after-land","model":"m1","attempt":1,"pass":true,"seconds":1.0,"cost":1.0}"#,
+                r#"{"kind":"act","tier":"fast","account":"acc","offer":"acc/m1/a1","order_id":"o-land-after-fix","model":"m1","attempt":1,"pass":true,"seconds":1.0,"cost":1.0}"#,
+                r#"{"kind":"act","tier":"fast","account":"acc","offer":"acc/m1/a1","order_id":"o-tie","model":"m1","attempt":1,"pass":true,"seconds":1.0,"cost":1.0}"#,
+            ],
+        );
+        write_lines(
+            &events,
+            &[
+                r#"{"order_id":"o-fix-after-land","verdict":"LAND","by":"r","ts":10}"#,
+                r#"{"order_id":"o-fix-after-land","verdict":"FIX","by":"r","ts":20}"#,
+                r#"{"order_id":"o-land-after-fix","verdict":"FIX","by":"r","ts":10}"#,
+                r#"{"order_id":"o-land-after-fix","verdict":"LAND","by":"r","ts":20}"#,
+                // Equal ts: the later line in the file wins, here FIX over LAND.
+                r#"{"order_id":"o-tie","verdict":"LAND","by":"r","ts":30}"#,
+                r#"{"order_id":"o-tie","verdict":"FIX","by":"r","ts":30}"#,
+            ],
+        );
+        let rows = summarize_with_events(&runs, &missing, &events).unwrap();
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        let row = &rows[0];
+        assert_eq!(row.landed_orders, 1, "{row:?}");
+        // Six verdicts over three orders: two rounds per order on average.
+        assert_eq!(row.review_rounds_per_order, 2.0, "{row:?}");
+    }
+
+    #[test]
+    fn null_cost_landed_order_is_excluded_from_cost_per_landed_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let runs = dir.path().join("runs.jsonl");
+        let events = dir.path().join("events.jsonl");
+        let missing = dir.path().join("missing.jsonl");
+        write_lines(
+            &runs,
+            &[
+                // One known cost and one null cost: incomplete, so not counted.
+                r#"{"kind":"act","tier":"fast","account":"acc","offer":"acc/m1/a1","order_id":"o-mix","model":"m1","attempt":1,"pass":false,"seconds":1.0,"cost":0.5}"#,
+                r#"{"kind":"act","tier":"fast","account":"acc","offer":"acc/m1/a1","order_id":"o-mix","model":"m1","attempt":2,"pass":true,"seconds":2.0,"cost":null}"#,
+            ],
+        );
+        write_lines(
+            &events,
+            &[r#"{"order_id":"o-mix","verdict":"LAND","by":"r","ts":10}"#],
+        );
+        let rows = summarize_with_events(&runs, &missing, &events).unwrap();
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert_eq!(rows[0].landed_orders, 1, "{rows:?}");
+        assert_eq!(rows[0].cost_per_landed_order, None, "{rows:?}");
+    }
+
+    #[test]
+    fn verdicts_attribute_to_winning_offer_not_first_attempt() {
+        let dir = tempfile::tempdir().unwrap();
+        let runs = dir.path().join("runs.jsonl");
+        let events = dir.path().join("events.jsonl");
+        let missing = dir.path().join("missing.jsonl");
+        write_lines(
+            &runs,
+            &[
+                r#"{"kind":"act","tier":"fast","account":"acc","offer":"acc/m1/loser","order_id":"o-1","model":"m1","attempt":1,"pass":false,"seconds":1.0,"cost":0.5,"winner":false}"#,
+                r#"{"kind":"act","tier":"fast","account":"acc","offer":"acc/m2/winner","order_id":"o-1","model":"m2","attempt":2,"pass":true,"seconds":2.0,"cost":1.5,"winner":true}"#,
+            ],
+        );
+        write_lines(
+            &events,
+            &[
+                r#"{"order_id":"o-1","verdict":"FIX","by":"r","ts":10}"#,
+                r#"{"order_id":"o-1","verdict":"LAND","by":"r","ts":20}"#,
+            ],
+        );
+        let rows = summarize_with_events(&runs, &missing, &events).unwrap();
+        let winner = rows.iter().find(|r| r.offer == "acc/m2/winner").unwrap();
+        let loser = rows.iter().find(|r| r.offer == "acc/m1/loser").unwrap();
+        assert_eq!(winner.landed_orders, 1, "{winner:?}");
+        // Order cost sums both attempts (0.5 + 1.5), attributed to the winner.
+        assert_eq!(winner.cost_per_landed_order, Some(2.0), "{winner:?}");
+        assert_eq!(winner.review_rounds_per_order, 2.0, "{winner:?}");
+        assert_eq!(loser.landed_orders, 0, "{loser:?}");
+        assert_eq!(loser.review_rounds_per_order, 0.0, "{loser:?}");
+    }
+
+    #[test]
+    fn malformed_events_line_reports_path_and_line() {
+        let dir = tempfile::tempdir().unwrap();
+        let events = dir.path().join("events.jsonl");
+        std::fs::write(
+            &events,
+            "{\"order_id\":\"o-1\",\"verdict\":\"LAND\",\"ts\":1}\n{oops}\n",
+        )
+        .unwrap();
+        let err = summarize_with_events(
+            &dir.path().join("missing.jsonl"),
+            &dir.path().join("missing.jsonl"),
+            &events,
+        )
+        .unwrap_err();
+        let text = format!("{err:#}");
+        assert!(text.contains("events.jsonl:2"), "{text}");
+        assert!(text.contains("malformed JSON line"), "{text}");
     }
 
     #[test]
