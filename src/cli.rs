@@ -395,17 +395,22 @@ fn run_suggest(args: SuggestArgs) -> ExitCode {
                     s.cost_per_landed_order,
                     s.landed_pieces,
                     rate,
-                    if s.cost_unknown_pieces > 0 {
-                        format!(" incomplete, unknown_cost={}", s.cost_unknown_pieces)
-                    } else {
-                        String::new()
-                    }
+                    incomplete_mark(s.cost_unknown_pieces)
                 );
             }
             None => println!("no proven offer yet for kind {}", args.kind),
         }
     }
     ExitCode::SUCCESS
+}
+
+/// Said at the end of a printed line whose figure leaves pieces out.
+fn incomplete_mark(cost_unknown_pieces: usize) -> String {
+    if cost_unknown_pieces > 0 {
+        format!(" incomplete, unknown_cost={cost_unknown_pieces}")
+    } else {
+        String::new()
+    }
 }
 
 fn run_escalate(args: EscalateArgs) -> ExitCode {
@@ -437,26 +442,20 @@ fn run_escalate(args: EscalateArgs) -> ExitCode {
         }
     };
     if args.json {
-        match escalation {
-            Some(e) => {
-                let value = serde_json::json!({
-                    "kind": e.kind,
-                    "tier": e.tier,
-                    "from": e.from,
-                    "offer": e.offer,
-                    "cost_per_landed_order": e.cost_per_landed_order,
-                    "landed_orders": e.landed_orders,
-                    "first_pass_rate": e.first_pass_rate,
-                });
-                match serde_json::to_string_pretty(&value) {
-                    Ok(text) => println!("{text}"),
-                    Err(err) => {
-                        eprintln!("{err:#}");
-                        return ExitCode::from(1);
-                    }
-                }
+        let value = crate::suggest::escalation_answer(
+            &rows,
+            &args.kind,
+            args.tier.as_deref(),
+            min_landed,
+            &args.failed_offer,
+            escalation.as_ref(),
+        );
+        match serde_json::to_string_pretty(&value) {
+            Ok(text) => println!("{text}"),
+            Err(err) => {
+                eprintln!("{err:#}");
+                return ExitCode::from(1);
             }
-            None => println!("null"),
         }
     } else {
         match escalation {
@@ -465,8 +464,15 @@ fn run_escalate(args: EscalateArgs) -> ExitCode {
                     .first_pass_rate
                     .map_or_else(|| "-".to_string(), |v| format!("{v:.1}%"));
                 println!(
-                    "escalate kind={} tier={} from={} to={} cost_per_landed_order={:.4} landed={} first_pass_rate={}",
-                    e.kind, e.tier, e.from, e.offer, e.cost_per_landed_order, e.landed_orders, rate
+                    "escalate kind={} tier={} from={} to={} cost_per_landed_order={:.4} landed={} first_pass_rate={}{}",
+                    e.kind,
+                    e.tier,
+                    e.from,
+                    e.offer,
+                    e.cost_per_landed_order,
+                    e.landed_pieces,
+                    rate,
+                    incomplete_mark(e.cost_unknown_pieces)
                 );
             }
             None => println!(

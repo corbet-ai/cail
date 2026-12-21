@@ -1,3 +1,4 @@
+use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -74,22 +75,52 @@ fn escalate_args(
     .to_vec()
 }
 
+/// The file at `path` below the package root, as JSON.
+fn read(path: &str) -> Value {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join(path);
+    serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap()
+}
+
+fn is_an_answer(value: &Value) -> bool {
+    jsonschema::validator_for(&read("schemas/learn-escalate.schema.json"))
+        .unwrap()
+        .is_valid(value)
+}
+
+/// What `args --json` answers, checked against the schema.
+fn answered(args: &[String]) -> Value {
+    let mut args = args.to_vec();
+    args.push("--json".to_string());
+    let (ok, out, err) = run_owned(&args);
+    assert!(ok, "escalate json: {err}");
+    let answer = serde_json::from_str(&out).expect("json");
+    assert!(is_an_answer(&answer), "{out}");
+    answer
+}
+
 #[test]
 fn escalate_json_names_cheaper_offer() {
     let dir = tempfile::tempdir().unwrap();
     let (runs, results, events) = fixture(dir.path());
     let lessons = dir.path().join("lessons.jsonl");
-    let mut args = escalate_args(&runs, &results, &events, &lessons, "acc/m1/a1");
-    args.push("--json".to_string());
-    let (ok, out, err) = run_owned(&args);
-    assert!(ok, "escalate: {err}");
-    let value: serde_json::Value = serde_json::from_str(&out).expect("json");
-    assert_eq!(value["kind"], "act", "{out}");
-    assert_eq!(value["tier"], "fast", "{out}");
-    assert_eq!(value["from"], "acc/m1/a1", "{out}");
-    assert_eq!(value["offer"], "acc/m2/a2", "{out}");
-    assert_eq!(value["cost_per_landed_order"], 1.0, "{out}");
-    assert_eq!(value["landed_orders"], 1, "{out}");
+    let args = escalate_args(&runs, &results, &events, &lessons, "acc/m1/a1");
+    assert_eq!(
+        answered(&args),
+        json!({"version": 1, "answer": "offer", "kind": "act", "tier": "fast", "min_landed": 1,
+            "from": "acc/m1/a1", "offer": "acc/m2/a2", "landed_pieces": 1,
+            "cost_per_landed": 1.0, "cost_incomplete": false, "cost_unknown_pieces": 0,
+            "first_pass_rate": 100.0})
+    );
+}
+
+#[test]
+fn escalate_examples_are_what_they_are_named() {
+    for valid in ["valid", "none-cheaper.valid"] {
+        assert!(is_an_answer(&read(&format!(
+            "examples/learn-escalate.{valid}.json"
+        ))));
+    }
+    assert!(!is_an_answer(&read("examples/learn-escalate.invalid.json")));
 }
 
 #[test]
@@ -108,15 +139,16 @@ fn escalate_human_line_shape() {
 }
 
 #[test]
-fn escalate_nothing_cheaper_is_null_and_exits_zero() {
+fn escalate_nothing_cheaper_says_so_and_exits_zero() {
     let dir = tempfile::tempdir().unwrap();
     let (runs, results, events) = fixture(dir.path());
     let lessons = dir.path().join("lessons.jsonl");
-    let mut args = escalate_args(&runs, &results, &events, &lessons, "acc/m2/a2");
-    args.push("--json".to_string());
-    let (ok, out, err) = run_owned(&args);
-    assert!(ok, "escalate json: {err}");
-    assert_eq!(out.trim(), "null");
+    let args = escalate_args(&runs, &results, &events, &lessons, "acc/m2/a2");
+    assert_eq!(
+        answered(&args),
+        json!({"version": 1, "answer": "none_cheaper", "kind": "act", "min_landed": 1,
+            "from": "acc/m2/a2"})
+    );
 
     let args = escalate_args(&runs, &results, &events, &lessons, "acc/m2/a2");
     let (ok, out, err) = run_owned(&args);
@@ -128,7 +160,7 @@ fn escalate_nothing_cheaper_is_null_and_exits_zero() {
 }
 
 #[test]
-fn escalate_missing_journals_is_null_and_malformed_lessons_fails() {
+fn escalate_without_journals_knows_too_little_and_malformed_lessons_fails() {
     let dir = tempfile::tempdir().unwrap();
     let lessons = dir.path().join("lessons.jsonl");
     let args = escalate_args(
@@ -144,11 +176,11 @@ fn escalate_missing_journals_is_null_and_malformed_lessons_fails() {
         out.trim(),
         "no cheaper proven offer for kind act from acc/m1/a1"
     );
-    let mut json_args = args.clone();
-    json_args.push("--json".to_string());
-    let (ok, out, err) = run_owned(&json_args);
-    assert!(ok, "missing journals json: {err}");
-    assert_eq!(out.trim(), "null");
+    assert_eq!(
+        answered(&args),
+        json!({"version": 1, "answer": "not_enough_known", "kind": "act", "min_landed": 1,
+            "from": "acc/m1/a1"})
+    );
 
     std::fs::write(&lessons, "{bad json\n").unwrap();
     let (ok, _out, err) = run_owned(&args);

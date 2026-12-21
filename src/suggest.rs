@@ -65,6 +65,36 @@ pub fn answer(
     answer
 }
 
+/// What `learn escalate --json` prints (`schemas/learn-escalate.schema.json`):
+/// [`answer`] with the failed offer as `from`. Where `rows` prove another offer
+/// but none of them is cheaper, the word is `none_cheaper`.
+pub fn escalation_answer(
+    rows: &[SummaryRow],
+    kind: &str,
+    tier: Option<&str>,
+    min_landed: usize,
+    failed_offer: &str,
+    escalation: Option<&Escalation>,
+) -> Value {
+    let found = escalation.map(|e| Suggestion {
+        kind: e.kind.clone(),
+        tier: e.tier.clone(),
+        offer: e.offer.clone(),
+        cost_per_landed_order: e.cost_per_landed_order,
+        landed_pieces: e.landed_pieces,
+        cost_unknown_pieces: e.cost_unknown_pieces,
+        first_pass_rate: e.first_pass_rate,
+    });
+    let mut answer = answer(kind, tier, min_landed, found.as_ref());
+    answer["from"] = json!(failed_offer);
+    let proven = costed_rows(rows, kind, tier)
+        .any(|(r, _)| r.offer != failed_offer && r.costed_landed_orders >= min_landed);
+    if found.is_none() && proven {
+        answer["answer"] = json!("none_cheaper");
+    }
+    answer
+}
+
 /// A proven offer to retry a failed offer on: the escalation signal.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Escalation {
@@ -75,7 +105,10 @@ pub struct Escalation {
     /// The suggested stronger destination offer.
     pub offer: String,
     pub cost_per_landed_order: f64,
-    pub landed_orders: usize,
+    /// As in [`Suggestion`].
+    pub landed_pieces: usize,
+    /// As in [`Suggestion`].
+    pub cost_unknown_pieces: usize,
     /// Percent passing on attempt 1; `None` when the offer has no first attempt.
     pub first_pass_rate: Option<f64>,
 }
@@ -162,7 +195,8 @@ pub fn escalate(
             from: failed_offer.to_string(),
             offer: row.offer.clone(),
             cost_per_landed_order: cost,
-            landed_orders: row.landed_orders,
+            landed_pieces: row.costed_landed_orders,
+            cost_unknown_pieces: row.landed_orders - row.costed_landed_orders,
             first_pass_rate: row.first_pass_rate,
         }))
 }
@@ -310,7 +344,7 @@ mod tests {
         assert_eq!(e.from, "failed", "{e:?}");
         assert_eq!(e.offer, "b", "{e:?}");
         assert_eq!(e.cost_per_landed_order, 1.5, "{e:?}");
-        assert_eq!(e.landed_orders, 3, "{e:?}");
+        assert_eq!(e.landed_pieces, 3, "{e:?}");
 
         // The failed offer is never returned, even when it is the cheapest row.
         let cheapest = vec![

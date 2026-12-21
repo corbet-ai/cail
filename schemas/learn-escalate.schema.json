@@ -1,0 +1,37 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://corbet.ch/schemas/cai/learn-escalate.schema.json",
+  "title": "cail learn escalate --json",
+  "type": "object",
+  "required": ["version", "answer", "kind", "min_landed", "from"],
+  "properties": {
+    "version": { "const": 1 },
+    "answer": { "enum": ["offer", "not_enough_known", "none_cheaper"] },
+    "kind": { "type": "string" },
+    "tier": { "type": "string", "minLength": 1 },
+    "min_landed": { "type": "integer", "minimum": 0 },
+    "from": { "type": "string" },
+    "offer": { "type": "string", "minLength": 1 },
+    "landed_pieces": { "type": "integer", "minimum": 1 },
+    "cost_per_landed": { "type": "number", "minimum": 0 },
+    "cost_incomplete": { "type": "boolean" },
+    "cost_unknown_pieces": { "type": "integer", "minimum": 0 },
+    "first_pass_rate": { "type": "number", "minimum": 0, "maximum": 100 }
+  },
+  "if": { "properties": { "answer": { "const": "offer" } } },
+  "then": {
+    "required": ["offer", "landed_pieces", "cost_per_landed", "cost_incomplete", "cost_unknown_pieces"]
+  },
+  "else": {
+    "not": {
+      "anyOf": [
+        { "required": ["offer"] },
+        { "required": ["landed_pieces"] },
+        { "required": ["cost_per_landed"] },
+        { "required": ["cost_incomplete"] },
+        { "required": ["cost_unknown_pieces"] },
+        { "required": ["first_pass_rate"] }
+      ]
+    }
+  }
+}
