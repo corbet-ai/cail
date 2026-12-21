@@ -83,6 +83,8 @@ pub struct SummaryRow {
     /// Mean total order cost over landed orders with complete cost; `None`
     /// when no landed order has a complete cost.
     pub cost_per_landed_order: Option<f64>,
+    /// Landed orders with a fully reported cost: the ones that figure is computed over.
+    pub costed_landed_orders: usize,
     /// Bound verdicts (`LAND` and `FIX`) per order, averaged over this
     /// offer's orders; `0.0` when it has no orders.
     pub review_rounds_per_order: f64,
@@ -420,6 +422,7 @@ fn summarize_journal(runs: &Path, results: &Path, events: Vec<Event>) -> Result<
                 cost_per_passed_gate: (acc.passed_cost_known > 0)
                     .then(|| acc.passed_cost_sum / acc.passed_cost_known as f64),
                 landed_orders: landed.0,
+                costed_landed_orders: landed.2,
                 cost_per_landed_order: (landed.2 > 0).then(|| landed.1 / landed.2 as f64),
                 review_rounds_per_order: if rounds.1 > 0 {
                     rounds.0 as f64 / rounds.1 as f64

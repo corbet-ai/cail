@@ -368,25 +368,18 @@ fn run_suggest(args: SuggestArgs) -> ExitCode {
             }
         };
     if args.json {
-        match suggestion {
-            Some(s) => {
-                let value = serde_json::json!({
-                    "kind": s.kind,
-                    "tier": s.tier,
-                    "offer": s.offer,
-                    "cost_per_landed_order": s.cost_per_landed_order,
-                    "landed_orders": s.landed_orders,
-                    "first_pass_rate": s.first_pass_rate,
-                });
-                match serde_json::to_string_pretty(&value) {
-                    Ok(text) => println!("{text}"),
-                    Err(err) => {
-                        eprintln!("{err:#}");
-                        return ExitCode::from(1);
-                    }
-                }
+        let value = crate::suggest::answer(
+            &args.kind,
+            args.tier.as_deref(),
+            min_landed,
+            suggestion.as_ref(),
+        );
+        match serde_json::to_string_pretty(&value) {
+            Ok(text) => println!("{text}"),
+            Err(err) => {
+                eprintln!("{err:#}");
+                return ExitCode::from(1);
             }
-            None => println!("null"),
         }
     } else {
         match suggestion {
@@ -396,7 +389,7 @@ fn run_suggest(args: SuggestArgs) -> ExitCode {
                     .map_or_else(|| "-".to_string(), |v| format!("{v:.1}%"));
                 println!(
                     "suggest kind={} tier={} offer={} cost_per_landed_order={:.4} landed={} first_pass_rate={}",
-                    s.kind, s.tier, s.offer, s.cost_per_landed_order, s.landed_orders, rate
+                    s.kind, s.tier, s.offer, s.cost_per_landed_order, s.landed_pieces, rate
                 );
             }
             None => println!("no proven offer yet for kind {}", args.kind),

@@ -1,13 +1,14 @@
 //! Deterministic suggestion of the cheapest proven offer for a kind (and
 //! optional tier), from the landed-order columns of [`SummaryRow`].
 //!
-//! An offer is proven only when it has at least `min_landed` landed orders
-//! and a known cost per landed order. There is no randomness and no wall
+//! An offer is proven only when it has a known cost per landed order and at
+//! least `min_landed` landed orders that figure is computed over. There is no randomness and no wall
 //! clock: the same rows always give the same suggestion.
 
 use std::cmp::Ordering;
 
 use anyhow::Result;
+use serde_json::{Value, json};
 
 use crate::report::SummaryRow;
 
@@ -18,9 +19,45 @@ pub struct Suggestion {
     pub tier: String,
     pub offer: String,
     pub cost_per_landed_order: f64,
-    pub landed_orders: usize,
+    /// The landed pieces with a fully reported cost that the figure rests on.
+    pub landed_pieces: usize,
     /// Percent passing on attempt 1; `None` when the offer has no first attempt.
     pub first_pass_rate: Option<f64>,
+}
+
+/// The version of the answer [`answer`] writes.
+pub const ANSWER_VERSION: u32 = 1;
+
+/// What `learn suggest --json` prints (`schemas/learn-suggest.schema.json`):
+/// an offer, or `not_enough_known` for the kind and tier asked about. What is
+/// not known is left out, never null.
+pub fn answer(
+    kind: &str,
+    tier: Option<&str>,
+    min_landed: usize,
+    suggestion: Option<&Suggestion>,
+) -> Value {
+    let mut answer = json!({
+        "version": ANSWER_VERSION,
+        "answer": "not_enough_known",
+        "kind": kind,
+        "min_landed": min_landed,
+    });
+    // An offer names the tier its figures are from, else the tier asked about.
+    let tier = suggestion.map_or(tier.unwrap_or_default(), |s| &s.tier);
+    if !tier.is_empty() {
+        answer["tier"] = json!(tier);
+    }
+    if let Some(s) = suggestion {
+        answer["answer"] = json!("offer");
+        answer["offer"] = json!(s.offer);
+        answer["landed_pieces"] = json!(s.landed_pieces);
+        answer["cost_per_landed"] = json!(s.cost_per_landed_order);
+        if let Some(rate) = s.first_pass_rate {
+            answer["first_pass_rate"] = json!(rate);
+        }
+    }
+    answer
 }
 
 /// A proven offer to retry a failed offer on: the escalation signal.
@@ -63,10 +100,10 @@ fn costed_rows<'a>(
 /// Pick the cheapest proven offer among `rows`.
 ///
 /// Rows are filtered to `kind` (and `tier` when given), then to those with
-/// `landed_orders >= min_landed` and a known `cost_per_landed_order`. The
+/// `costed_landed_orders >= min_landed` and a known `cost_per_landed_order`. The
 /// winner has the lowest `cost_per_landed_order`; ties go to the lowest
 /// `attempts`, then the lexicographically smallest `offer`. `Ok(None)` when
-/// nothing qualifies; callers print `null` (`--json`) or
+/// nothing qualifies; callers print `not_enough_known` (`--json`, [`answer`]) or
 /// `no proven offer yet for kind …` (human). The `Result` leaves room for
 /// checks that can fail without changing this signature.
 pub fn suggest(
@@ -76,14 +113,14 @@ pub fn suggest(
     min_landed: usize,
 ) -> Result<Option<Suggestion>> {
     Ok(costed_rows(rows, kind, tier)
-        .filter(|(r, _)| r.landed_orders >= min_landed)
+        .filter(|(r, _)| r.costed_landed_orders >= min_landed)
         .min_by(|(a, a_cost), (b, b_cost)| compare_candidates(a, *a_cost, b, *b_cost))
         .map(|(row, cost)| Suggestion {
             kind: row.kind.clone(),
             tier: row.tier.clone(),
             offer: row.offer.clone(),
             cost_per_landed_order: cost,
-            landed_orders: row.landed_orders,
+            landed_pieces: row.costed_landed_orders,
             first_pass_rate: row.first_pass_rate,
         }))
 }
@@ -94,7 +131,7 @@ pub fn suggest(
 /// kind/tier filter (picked by the `suggest` ordering); its cost is `None`
 /// when no such row exists or its cost is unknown, and then any proven
 /// candidate qualifies. Candidates exclude the failed offer itself, need
-/// `landed_orders >= min_landed` and a known cost, and must be strictly
+/// `costed_landed_orders >= min_landed` and a known cost, and must be strictly
 /// cheaper than the bar when one exists. The winner uses the `suggest`
 /// ordering. `Ok(None)` when nothing qualifies.
 pub fn escalate(
@@ -110,7 +147,7 @@ pub fn escalate(
         .map(|(_, cost)| cost);
     Ok(costed_rows(rows, kind, tier)
         .filter(|(r, _)| r.offer != failed_offer)
-        .filter(|(r, _)| r.landed_orders >= min_landed)
+        .filter(|(r, _)| r.costed_landed_orders >= min_landed)
         .filter(|(_, cost)| bar.is_none_or(|bar| *cost < bar))
         .min_by(|(a, a_cost), (b, b_cost)| compare_candidates(a, *a_cost, b, *b_cost))
         .map(|(row, cost)| Escalation {
@@ -146,6 +183,7 @@ mod tests {
             cost_per_passed_gate: None,
             landed_orders: 0,
             cost_per_landed_order: None,
+            costed_landed_orders: 0,
             review_rounds_per_order: 0.0,
             never_landed: 0,
             unbound_verdicts: 0,
@@ -155,6 +193,7 @@ mod tests {
 
     fn landed(mut r: SummaryRow, landed_orders: usize, cost: f64) -> SummaryRow {
         r.landed_orders = landed_orders;
+        r.costed_landed_orders = landed_orders;
         r.cost_per_landed_order = Some(cost);
         r
     }
@@ -171,7 +210,7 @@ mod tests {
             .expect("a suggestion");
         assert_eq!(s.offer, "b", "{s:?}");
         assert_eq!(s.cost_per_landed_order, 1.5, "{s:?}");
-        assert_eq!(s.landed_orders, 3, "{s:?}");
+        assert_eq!(s.landed_pieces, 3, "{s:?}");
     }
 
     #[test]
@@ -179,9 +218,11 @@ mod tests {
         let mut fewer = row("act", "fast", "z", 2);
         fewer.cost_per_landed_order = Some(1.0);
         fewer.landed_orders = 1;
+        fewer.costed_landed_orders = 1;
         let mut more = row("act", "fast", "a", 5);
         more.cost_per_landed_order = Some(1.0);
         more.landed_orders = 1;
+        more.costed_landed_orders = 1;
         // Equal cost: the larger attempt count loses even with a smaller name.
         let s = suggest(&[more.clone(), fewer.clone()], "act", None, 1)
             .unwrap()
@@ -192,6 +233,7 @@ mod tests {
         let mut alpha = row("act", "fast", "alpha", 2);
         alpha.cost_per_landed_order = Some(1.0);
         alpha.landed_orders = 1;
+        alpha.costed_landed_orders = 1;
         let s = suggest(&[fewer, alpha], "act", None, 1)
             .unwrap()
             .expect("a suggestion");
@@ -346,12 +388,15 @@ mod tests {
         let mut more = row("act", "fast", "a", 5);
         more.cost_per_landed_order = Some(1.0);
         more.landed_orders = 1;
+        more.costed_landed_orders = 1;
         let mut fewer = row("act", "fast", "z", 2);
         fewer.cost_per_landed_order = Some(1.0);
         fewer.landed_orders = 1;
+        fewer.costed_landed_orders = 1;
         let mut alpha = row("act", "fast", "alpha", 2);
         alpha.cost_per_landed_order = Some(1.0);
         alpha.landed_orders = 1;
+        alpha.costed_landed_orders = 1;
         let failed = landed(row("act", "fast", "failed", 1), 1, 5.0);
         let rows = vec![more, fewer, alpha, failed];
         let s = suggest(&rows, "act", None, 1)
