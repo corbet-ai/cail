@@ -286,3 +286,35 @@ fn report_counts_lessons_and_suggest_is_unchanged() {
     assert!(!ok, "malformed lessons must fail suggest");
     assert!(err.contains("malformed JSON line"), "{err}");
 }
+
+#[test]
+fn add_waits_for_the_journal_lock_also_through_a_link() {
+    let dir = tempfile::tempdir().unwrap();
+    let real = dir.path().join("real");
+    std::fs::create_dir(&real).unwrap();
+    let journal = real.join("lessons.jsonl");
+    std::fs::write(&journal, "").unwrap();
+    let link = dir.path().join("lessons.jsonl");
+    std::os::unix::fs::symlink(&journal, &link).unwrap();
+
+    for named in [&journal, &link] {
+        let held = std::fs::File::create(real.join("lessons.jsonl.lock")).unwrap();
+        held.lock().unwrap();
+        let before = std::fs::read_to_string(&journal).unwrap();
+        let mut child = Command::new(env!("CARGO_BIN_EXE_cail"))
+            .args(["learn", "add", "--kind", "act", "--offer", "acc/m1"])
+            .args(["--lesson", "short brief", "--by", "r1", "--lessons"])
+            .arg(named)
+            .spawn()
+            .unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        assert!(child.try_wait().unwrap().is_none(), "did not wait");
+        assert_eq!(std::fs::read_to_string(&journal).unwrap(), before);
+        held.unlock().unwrap();
+        assert!(child.wait().unwrap().success());
+        assert_eq!(
+            std::fs::read_to_string(&journal).unwrap().lines().count(),
+            before.lines().count() + 1
+        );
+    }
+}

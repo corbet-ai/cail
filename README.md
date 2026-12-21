@@ -35,7 +35,7 @@ order.
 | `cail learn verify` | implemented | Print `lessons ok: <n>` when every journal line validates; otherwise exit 1 naming the path and line |
 
 The lesson journal (`lessons.jsonl`, one JSON line per lesson, append-only)
-has the line shape `{"kind": "...", "tier": "...", "offer": "account/model/access", "lesson": "...", "by": "...", "order_id": "...", "ts": 0}`; `tier` and `order_id` are omitted when empty, and `ts` is Unix seconds written at add time. Appends assume a single writer at a time and are synced to disk; there is no locking. Unknown JSON fields on a journal line are rejected on read.
+has the line shape `{"kind": "...", "tier": "...", "offer": "account/model/access", "lesson": "...", "by": "...", "order_id": "...", "ts": 0}`; `tier` and `order_id` are omitted when empty, and `ts` is Unix seconds written at add time. An append holds an exclusive lock on `<journal>.lock` (beside the file a link points to) and is synced to disk before releasing it. Unknown JSON fields on a journal line are rejected on read.
 
 Next release tag: `cail-v0.2.0`.
 

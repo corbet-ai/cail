@@ -1,9 +1,9 @@
 //! Append-only lesson journal: one JSON line per lesson.
 //!
-//! The journal assumes a single writer at a time: a reviewer or operator
-//! appends lessons while no other writer appends concurrently. Appends are
-//! plain appends synced to disk (`sync_all`) with no locking, so the
-//! format stays a readable JSON-lines file any tool can inspect.
+//! An append holds an exclusive lock on `<journal>.lock`, beside the file the
+//! journal path resolves to, and is synced to disk (`sync_all`) before the
+//! lock is released, so writers never interleave a line. The journal stays a
+//! readable JSON-lines file any tool can inspect.
 
 use std::collections::BTreeMap;
 use std::fs::OpenOptions;
@@ -90,8 +90,8 @@ pub fn validate(lesson: &Lesson) -> Result<()> {
     Ok(())
 }
 
-/// Append one validated lesson line to `path`, creating parent directories
-/// and syncing the file before returning.
+/// Append one validated lesson line to `path` under the journal lock,
+/// creating parent directories and syncing the file before returning.
 pub fn append(path: &Path, lesson: &Lesson) -> Result<()> {
     validate(lesson)?;
     if let Some(parent) = path.parent()
@@ -107,11 +107,30 @@ pub fn append(path: &Path, lesson: &Lesson) -> Result<()> {
         .append(true)
         .open(path)
         .with_context(|| format!("cannot open {}", path.display()))?;
+    let _lock = lock(path)?;
     file.write_all(line.as_bytes())
         .with_context(|| format!("cannot write {}", path.display()))?;
     file.sync_all()
         .with_context(|| format!("cannot sync {}", path.display()))?;
     Ok(())
+}
+
+/// Lock the journal at `path`, which exists; the lock lasts as long as the
+/// returned file. A link and its target share one lock.
+fn lock(path: &Path) -> Result<std::fs::File> {
+    let mut name = std::fs::canonicalize(path)
+        .with_context(|| format!("cannot resolve {}", path.display()))?
+        .into_os_string();
+    name.push(".lock");
+    let file = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(&name)
+        .with_context(|| format!("cannot open lock {}", Path::new(&name).display()))?;
+    file.lock()
+        .with_context(|| format!("cannot lock {}", path.display()))?;
+    Ok(file)
 }
 
 /// Read all lessons from `path`; a missing file is an empty list. A
