@@ -1,0 +1,29 @@
+schema = 1
+project = "cail"
+
+[render]
+render_schema = 3
+
+[checks.cail-rust]
+kind = "commands"
+cache_tools = [["rustc", "-vV"], ["cargo", "--version"]]
+commands = [
+  ["cargo", "fmt", "--all", "--", "--check"],
+  ["cargo", "test", "--locked", "--all-targets"],
+  ["cargo", "clippy", "--all-targets", "--locked", "--", "-D", "warnings"],
+]
+
+[jobs.verify]
+scheduler = "forgejo"
+runs_on = "linux"
+checks = ["cail-rust"]
+workflow = "ci"
+command = ["ccid:run-declared-checks"]
+
+# Release cut by cidr (tag cail-v<version>), never cached: the release run hands over CIDR_RELEASE_*.
+[checks.cail-release-build]
+kind = "commands"
+commands = [["bash", ".ci/cail-release-build.sh"]]
+cache = false
+
+[publish]

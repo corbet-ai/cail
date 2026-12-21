@@ -1,0 +1,27 @@
+[package]
+name = "cail"
+version = "0.1.0"
+edition = "2024"
+description = "Learning: quality-gate feedback into cost per accepted result, and a lesson journal per kind and tier"
+repository = "https://git.corbet.ch/corbet-ai/cail"
+publish = false
+license = "LGPL-3.0-only WITH LGPL-3.0-linking-exception"
+
+[[bin]]
+name = "cail"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1.0.105"
+clap = { version = "4.6.10", features = ["derive"] }
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+
+[dev-dependencies]
+tempfile = "3.27.0"
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
