@@ -204,3 +204,134 @@ fn the_printed_report_marks_an_incomplete_figure_and_shows_both_counts() {
     assert!(line.contains(" 1.0000(incomplete,left_out=1) "), "{line}");
     assert!(line.ends_with(" 0 1 1"), "{line}");
 }
+
+/// Landed pieces per offer, one for each cost; `None` is a cost nobody reported.
+fn landed(offers: &[(&str, &[Option<f64>])]) -> TempDir {
+    let mut runs = Vec::new();
+    let mut slices = Vec::new();
+    for (offer, costs) in offers {
+        for (at, cost) in costs.iter().enumerate() {
+            let slice = format!("s-{offer}-{at}");
+            runs.push(run(&slice, *cost).replace("acc/m/a", &format!("acc/m/{offer}")));
+            slices.push(slice);
+        }
+    }
+    let dir = journals(&runs);
+    for slice in &slices {
+        outcome(dir.path(), "events.jsonl", slice, true, json!({}));
+    }
+    dir
+}
+
+/// What `escalate --json` answers for the failed offer `from`.
+fn escalate(dir: &Path, from: &str) -> Value {
+    let from = format!("acc/m/{from}");
+    let args = ["--json", "--kind", "act", "--failed-offer", &from];
+    let answer = serde_json::from_slice(&learn(dir, "escalate", &args).stdout).unwrap();
+    let schema = std::fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("schemas/learn-escalate.schema.json"),
+    )
+    .unwrap();
+    let schema: Value = serde_json::from_str(&schema).unwrap();
+    assert!(
+        jsonschema::validator_for(&schema)
+            .unwrap()
+            .is_valid(&answer),
+        "{answer}"
+    );
+    answer
+}
+
+/// The words, the offer named and what is said about the failed offer's cost.
+fn said(answer: &Value) -> (&str, Option<&str>, bool, u64) {
+    (
+        answer["answer"].as_str().unwrap(),
+        answer["offer"].as_str(),
+        answer["from_cost_unknown"].as_bool().unwrap(),
+        answer["from_cost_unknown_pieces"].as_u64().unwrap(),
+    )
+}
+
+/// Two costs of three reported: a figure, and an incomplete one.
+const PARTLY: &[Option<f64>] = &[Some(1.0), Some(1.0), None];
+const PARTLY_DEAR: &[Option<f64>] = &[Some(9.0), Some(9.0), None];
+
+#[test]
+fn an_incomplete_cost_of_the_failed_offer_is_no_bar() {
+    // Its figure of 1.0 would rule out 5.0; it is unknown, so the dearer one is named.
+    let dir = landed(&[("b", PARTLY), ("a", &[Some(5.0)])]);
+    let answer = escalate(dir.path(), "b");
+    assert_eq!(
+        said(&answer),
+        ("offer", Some("acc/m/a"), true, 1),
+        "{answer}"
+    );
+
+    // Only offers with a complete cost may be named then.
+    let dir = landed(&[("b", PARTLY), ("a", PARTLY_DEAR)]);
+    let answer = escalate(dir.path(), "b");
+    assert_eq!(
+        said(&answer),
+        ("not_enough_known", None, true, 1),
+        "{answer}"
+    );
+
+    let line = String::from_utf8(
+        learn(
+            landed(&[("b", PARTLY), ("a", &[Some(5.0)])]).path(),
+            "escalate",
+            &["--kind", "act", "--failed-offer", "acc/m/b"],
+        )
+        .stdout,
+    )
+    .unwrap();
+    assert!(
+        line.trim_end().ends_with(" from_cost=unknown, left_out=1"),
+        "{line}"
+    );
+}
+
+#[test]
+fn none_cheaper_takes_two_complete_figures() {
+    let dir = landed(&[("b", &[Some(1.0)]), ("a", &[Some(5.0)])]);
+    let answer = escalate(dir.path(), "b");
+    assert_eq!(said(&answer), ("none_cheaper", None, false, 0), "{answer}");
+
+    // Nobody knows what the other offer costs in full.
+    let dir = landed(&[("b", &[Some(1.0)]), ("a", &[Some(5.0)]), ("c", PARTLY_DEAR)]);
+    let answer = escalate(dir.path(), "b");
+    assert_eq!(
+        said(&answer),
+        ("not_enough_known", None, false, 0),
+        "{answer}"
+    );
+
+    // An incomplete figure below a complete bar is still named, and marked.
+    let dir = landed(&[("b", &[Some(5.0)]), ("a", PARTLY)]);
+    let answer = escalate(dir.path(), "b");
+    assert_eq!(
+        said(&answer),
+        ("offer", Some("acc/m/a"), false, 0),
+        "{answer}"
+    );
+    assert_eq!(answer["cost_incomplete"], true, "{answer}");
+}
+
+#[test]
+fn a_failed_offer_that_never_landed_has_an_unknown_cost() {
+    let dir = landed(&[("a", &[Some(5.0)])]);
+    let answer = escalate(dir.path(), "b");
+    assert_eq!(
+        said(&answer),
+        ("offer", Some("acc/m/a"), true, 0),
+        "{answer}"
+    );
+
+    let dir = landed(&[("a", PARTLY)]);
+    let answer = escalate(dir.path(), "b");
+    assert_eq!(
+        said(&answer),
+        ("not_enough_known", None, true, 0),
+        "{answer}"
+    );
+}

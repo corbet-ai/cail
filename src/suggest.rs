@@ -65,51 +65,49 @@ pub fn answer(
 }
 
 /// What `learn escalate --json` prints (`schemas/learn-escalate.schema.json`):
-/// [`answer`] with the failed offer as `from`. Where `rows` prove another offer
-/// but none of them is cheaper, the word is `none_cheaper`.
+/// [`answer`] with the failed offer as `from`, and whether the comparison rests
+/// on an unknown cost of `from`, with the pieces left out of it.
 pub fn escalation_answer(
-    rows: &[SummaryRow],
     kind: &str,
     tier: Option<&str>,
     min_landed: usize,
-    failed_offer: &str,
-    escalation: Option<&Escalation>,
+    escalation: &Escalation,
 ) -> Value {
-    let found = escalation.map(|e| Suggestion {
-        kind: e.kind.clone(),
-        tier: e.tier.clone(),
-        offer: e.offer.clone(),
-        cost_per_landed: e.cost_per_landed,
-        landed_pieces: e.landed_pieces,
-        cost_unknown_pieces: e.cost_unknown_pieces,
-        first_pass_rate: e.first_pass_rate,
-    });
-    let mut answer = answer(kind, tier, min_landed, found.as_ref());
-    answer["from"] = json!(failed_offer);
-    let proven = costed_rows(rows, kind, tier)
-        .any(|(r, _)| r.offer != failed_offer && r.costed_landed_when_started_here >= min_landed);
-    if found.is_none() && proven {
+    let offer = match &escalation.found {
+        Found::Offer(offer) => Some(offer),
+        Found::NoneCheaper | Found::NotEnoughKnown => None,
+    };
+    let mut answer = answer(kind, tier, min_landed, offer);
+    if escalation.found == Found::NoneCheaper {
         answer["answer"] = json!("none_cheaper");
     }
+    answer["from"] = json!(escalation.from);
+    answer["from_cost_unknown"] = json!(escalation.from_left_out.is_some());
+    answer["from_cost_unknown_pieces"] = json!(escalation.from_left_out.unwrap_or(0));
     answer
 }
 
-/// A proven offer to retry a failed offer on: the escalation signal.
+/// The escalation signal: what is known about retrying a failed offer elsewhere.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Escalation {
-    pub kind: String,
-    pub tier: String,
     /// The failed offer.
     pub from: String,
-    /// The suggested stronger destination offer.
-    pub offer: String,
-    pub cost_per_landed: f64,
-    /// As in [`Suggestion`].
-    pub landed_pieces: usize,
-    /// As in [`Suggestion`].
-    pub cost_unknown_pieces: usize,
-    /// Percent passing on attempt 1; `None` when the offer has no first attempt.
-    pub first_pass_rate: Option<f64>,
+    /// `None` where the cost of `from` is known in full. Else it is unknown,
+    /// and this many of its pieces were left out for want of a cost.
+    pub from_left_out: Option<usize>,
+    pub found: Found,
+}
+
+/// The three answers of [`escalate`].
+#[derive(Debug, Clone, PartialEq)]
+pub enum Found {
+    /// The offer to retry on.
+    Offer(Suggestion),
+    /// Every other proven offer is known in full, as `from` is, and none costs
+    /// less.
+    NoneCheaper,
+    /// No offer can be named, and it is not known that none is cheaper.
+    NotEnoughKnown,
 }
 
 /// The `suggest` ordering, shared by every choice: a complete cost figure before
@@ -153,8 +151,23 @@ pub fn suggest(
     tier: Option<&str>,
     min_landed: usize,
 ) -> Result<Option<Suggestion>> {
-    Ok(costed_rows(rows, kind, tier)
-        .filter(|(r, _)| r.costed_landed_when_started_here >= min_landed)
+    Ok(cheapest(proven(rows, kind, tier, min_landed)))
+}
+
+/// The rows of `kind` (and `tier` when given) that prove an offer, with its cost.
+fn proven<'a>(
+    rows: &'a [SummaryRow],
+    kind: &'a str,
+    tier: Option<&'a str>,
+    min_landed: usize,
+) -> impl Iterator<Item = (&'a SummaryRow, f64)> {
+    costed_rows(rows, kind, tier)
+        .filter(move |(r, _)| r.costed_landed_when_started_here >= min_landed)
+}
+
+/// The first of `candidates` in the `suggest` ordering.
+fn cheapest<'a>(candidates: impl Iterator<Item = (&'a SummaryRow, f64)>) -> Option<Suggestion> {
+    candidates
         .min_by(|(a, a_cost), (b, b_cost)| compare_candidates(a, *a_cost, b, *b_cost))
         .map(|(row, cost)| Suggestion {
             kind: row.kind.clone(),
@@ -164,44 +177,60 @@ pub fn suggest(
             landed_pieces: row.costed_landed_when_started_here,
             cost_unknown_pieces: row.closed_pieces_cost_unknown_started_here,
             first_pass_rate: row.first_pass_rate,
-        }))
+        })
 }
 
 /// Pick the cheapest proven offer to retry `failed_offer` on.
 ///
-/// The bar is the failed offer's own best-known row under the same
-/// kind/tier filter (picked by the `suggest` ordering); its cost is `None`
-/// when no such row exists or its cost is unknown, and then any proven
-/// candidate qualifies. Candidates exclude the failed offer itself, need
-/// `costed_landed_when_started_here >= min_landed` and a known cost, and must be strictly
-/// cheaper than the bar when one exists. The winner uses the `suggest`
-/// ordering. `Ok(None)` when nothing qualifies.
+/// The bar is the cost of the failed offer under the same kind/tier filter,
+/// and only a complete figure is one: an incomplete figure, or none, leaves its
+/// cost unknown. Candidates exclude the failed offer itself, need
+/// `costed_landed_when_started_here >= min_landed` and a known cost, and are
+/// picked by the `suggest` ordering:
+///
+/// - with a bar, those strictly cheaper than it. Without one,
+///   [`Found::NoneCheaper`] only where every other proven offer has a complete
+///   figure, else [`Found::NotEnoughKnown`];
+/// - without a bar, those with a complete figure.
 pub fn escalate(
     rows: &[SummaryRow],
     kind: &str,
     tier: Option<&str>,
     failed_offer: &str,
     min_landed: usize,
-) -> Result<Option<Escalation>> {
+) -> Result<Escalation> {
+    let complete = |r: &SummaryRow| !r.cost_per_landed_when_started_here_incomplete;
     let bar = costed_rows(rows, kind, tier)
-        .filter(|(r, _)| r.offer == failed_offer)
-        .min_by(|(a, a_cost), (b, b_cost)| compare_candidates(a, *a_cost, b, *b_cost))
-        .map(|(_, cost)| cost);
-    Ok(costed_rows(rows, kind, tier)
-        .filter(|(r, _)| r.offer != failed_offer)
-        .filter(|(r, _)| r.costed_landed_when_started_here >= min_landed)
-        .filter(|(_, cost)| bar.is_none_or(|bar| *cost < bar))
-        .min_by(|(a, a_cost), (b, b_cost)| compare_candidates(a, *a_cost, b, *b_cost))
-        .map(|(row, cost)| Escalation {
-            kind: row.kind.clone(),
-            tier: row.tier.clone(),
-            from: failed_offer.to_string(),
-            offer: row.offer.clone(),
-            cost_per_landed: cost,
-            landed_pieces: row.costed_landed_when_started_here,
-            cost_unknown_pieces: row.closed_pieces_cost_unknown_started_here,
-            first_pass_rate: row.first_pass_rate,
-        }))
+        .filter(|(r, _)| r.offer == failed_offer && complete(r))
+        .map(|(_, cost)| cost)
+        .min_by(f64::total_cmp);
+    let from_left_out = bar.is_none().then(|| {
+        rows.iter()
+            .filter(|r| r.kind == kind && tier.is_none_or(|t| r.tier == t))
+            .filter(|r| r.offer == failed_offer)
+            .map(|r| r.closed_pieces_cost_unknown_started_here)
+            .sum()
+    });
+    let others = || proven(rows, kind, tier, min_landed).filter(|(r, _)| r.offer != failed_offer);
+    let offer = cheapest(others().filter(|(r, cost)| match bar {
+        Some(bar) => *cost < bar,
+        None => complete(r),
+    }));
+    let found = match offer {
+        Some(offer) => Found::Offer(offer),
+        None if bar.is_some()
+            && others().next().is_some()
+            && others().all(|(r, _)| complete(r)) =>
+        {
+            Found::NoneCheaper
+        }
+        None => Found::NotEnoughKnown,
+    };
+    Ok(Escalation {
+        from: failed_offer.to_string(),
+        from_left_out,
+        found,
+    })
 }
 
 #[cfg(test)]
@@ -216,6 +245,22 @@ mod tests {
             attempts,
             first_pass_rate: Some(100.0),
             ..SummaryRow::default()
+        }
+    }
+
+    /// The offer `escalate` names, if it names one.
+    fn named(
+        rows: &[SummaryRow],
+        tier: Option<&str>,
+        failed: &str,
+        min_landed: usize,
+    ) -> Option<Suggestion> {
+        match escalate(rows, "act", tier, failed, min_landed)
+            .unwrap()
+            .found
+        {
+            Found::Offer(offer) => Some(offer),
+            Found::NoneCheaper | Found::NotEnoughKnown => None,
         }
     }
 
@@ -253,7 +298,7 @@ mod tests {
         ];
         let s = suggest(&rows, "act", None, 1).unwrap().unwrap();
         assert_eq!(s.offer, "dear", "{s:?}");
-        let e = escalate(&rows, "act", None, "failed", 1).unwrap().unwrap();
+        let e = named(&rows, None, "failed", 1).unwrap();
         assert_eq!(e.offer, "dear", "{e:?}");
         // Alone it may still be named, and says what it misses.
         let s = suggest(&rows[..1], "act", None, 1).unwrap().unwrap();
@@ -342,10 +387,10 @@ mod tests {
             landed(row("act", "fast", "b", 1), 3, 1.5),
             landed(row("act", "fast", "c", 1), 5, 2.5),
         ];
-        let e = escalate(&rows, "act", None, "failed", 1)
-            .unwrap()
-            .expect("an escalation");
-        assert_eq!(e.from, "failed", "{e:?}");
+        let escalation = escalate(&rows, "act", None, "failed", 1).unwrap();
+        assert_eq!(escalation.from, "failed", "{escalation:?}");
+        assert_eq!(escalation.from_left_out, None, "{escalation:?}");
+        let e = named(&rows, None, "failed", 1).expect("an escalation");
         assert_eq!(e.offer, "b", "{e:?}");
         assert_eq!(e.cost_per_landed, 1.5, "{e:?}");
         assert_eq!(e.landed_pieces, 3, "{e:?}");
@@ -355,10 +400,9 @@ mod tests {
             landed(row("act", "fast", "failed", 1), 2, 0.1),
             landed(row("act", "fast", "a", 1), 2, 4.0),
         ];
-        assert!(
-            escalate(&cheapest, "act", None, "failed", 1)
-                .unwrap()
-                .is_none()
+        assert_eq!(
+            escalate(&cheapest, "act", None, "failed", 1).unwrap().found,
+            Found::NoneCheaper
         );
     }
 
@@ -370,12 +414,10 @@ mod tests {
             landed(row("act", "fast", "dearer", 1), 2, 2.0),
         ];
         // Only a strictly cheaper candidate qualifies; equal and dearer do not.
-        assert!(escalate(&rows, "act", None, "failed", 1).unwrap().is_none());
+        assert!(named(&rows, None, "failed", 1).is_none());
         let mut rows = rows;
         rows.push(landed(row("act", "fast", "cheaper", 1), 1, 0.5));
-        let e = escalate(&rows, "act", None, "failed", 1)
-            .unwrap()
-            .expect("an escalation");
+        let e = named(&rows, None, "failed", 1).expect("an escalation");
         assert_eq!(e.offer, "cheaper", "{e:?}");
     }
 
@@ -386,18 +428,15 @@ mod tests {
             landed(row("act", "fast", "a", 1), 1, 4.0),
             landed(row("act", "fast", "b", 1), 1, 2.0),
         ];
-        let e = escalate(&rows, "act", None, "missing", 1)
-            .unwrap()
-            .expect("an escalation");
+        let e = named(&rows, None, "missing", 1).expect("an escalation");
         assert_eq!(e.offer, "b", "{e:?}");
-        // A failed row with unknown cost also means no bar.
-        let rows = vec![
-            row("act", "fast", "failed", 1),
-            landed(row("act", "fast", "a", 1), 1, 4.0),
-        ];
-        let e = escalate(&rows, "act", None, "failed", 1)
-            .unwrap()
-            .expect("an escalation");
+        // A failed row without a figure also means no bar, and says what it left out.
+        let mut failed = row("act", "fast", "failed", 1);
+        failed.closed_pieces_cost_unknown_started_here = 3;
+        let rows = vec![failed, landed(row("act", "fast", "a", 1), 1, 4.0)];
+        let escalation = escalate(&rows, "act", None, "failed", 1).unwrap();
+        assert_eq!(escalation.from_left_out, Some(3), "{escalation:?}");
+        let e = named(&rows, None, "failed", 1).expect("an escalation");
         assert_eq!(e.offer, "a", "{e:?}");
     }
 
@@ -410,20 +449,17 @@ mod tests {
             landed(row("act", "slow", "other-tier", 1), 5, 0.2),
             landed(row("act", "fast", "ok", 1), 2, 1.0),
         ];
-        let e = escalate(&rows, "act", Some("fast"), "failed", 1)
-            .unwrap()
-            .expect("an escalation");
+        let e = named(&rows, Some("fast"), "failed", 1).expect("an escalation");
         assert_eq!(e.offer, "ok", "{e:?}");
         // Unfiltered by tier, the cheaper slow-tier offer wins instead.
-        let e = escalate(&rows, "act", None, "failed", 1)
-            .unwrap()
-            .expect("an escalation");
+        let e = named(&rows, None, "failed", 1).expect("an escalation");
         assert_eq!(e.offer, "other-tier", "{e:?}");
-        // A higher bar excludes everything.
-        assert!(
+        // A higher minimum excludes everything.
+        assert_eq!(
             escalate(&rows, "act", Some("fast"), "failed", 3)
                 .unwrap()
-                .is_none()
+                .found,
+            Found::NotEnoughKnown
         );
     }
 
@@ -443,9 +479,7 @@ mod tests {
         let s = suggest(&rows, "act", None, 1)
             .unwrap()
             .expect("a suggestion");
-        let e = escalate(&rows, "act", None, "failed", 1)
-            .unwrap()
-            .expect("an escalation");
+        let e = named(&rows, None, "failed", 1).expect("an escalation");
         assert_eq!(s.offer, "alpha", "{s:?}");
         assert_eq!(e.offer, s.offer, "{e:?}");
     }

@@ -15,7 +15,8 @@
     "cost_per_landed": { "type": "number", "minimum": 0 },
     "cost_incomplete": { "type": "boolean" },
     "cost_unknown_pieces": { "type": "integer", "minimum": 0 },
-    "first_pass_rate": { "type": "number", "minimum": 0, "maximum": 100 }
+    "first_pass_rate": { "type": "number", "minimum": 0, "maximum": 100 },
+    "lessons_not_read": { "type": "integer", "minimum": 1 }
   },
   "if": { "properties": { "answer": { "const": "offer" } } },
   "then": {

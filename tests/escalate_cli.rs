@@ -111,13 +111,14 @@ fn escalate_json_names_cheaper_offer() {
         json!({"version": 1, "answer": "offer", "kind": "act", "tier": "fast", "min_landed": 1,
             "from": "acc/m1/a1", "offer": "acc/m2/a2", "landed_pieces": 1,
             "cost_per_landed": 1.0, "cost_incomplete": false, "cost_unknown_pieces": 0,
-            "first_pass_rate": 100.0})
+            "first_pass_rate": 100.0, "from_cost_unknown": false,
+            "from_cost_unknown_pieces": 0})
     );
 }
 
 #[test]
 fn escalate_examples_are_what_they_are_named() {
-    for valid in ["valid", "none-cheaper.valid"] {
+    for valid in ["valid", "none-cheaper.valid", "from-unknown.valid"] {
         assert!(is_an_answer(&read(&format!(
             "examples/learn-escalate.{valid}.json"
         ))));
@@ -149,7 +150,7 @@ fn escalate_nothing_cheaper_says_so_and_exits_zero() {
     assert_eq!(
         answered(&args),
         json!({"version": 1, "answer": "none_cheaper", "kind": "act", "min_landed": 1,
-            "from": "acc/m2/a2"})
+            "from": "acc/m2/a2", "from_cost_unknown": false, "from_cost_unknown_pieces": 0})
     );
 
     let args = escalate_args(&runs, &results, &events, &lessons, "acc/m2/a2");
@@ -176,17 +177,17 @@ fn escalate_without_journals_knows_too_little_also_beside_a_broken_lesson() {
     assert!(ok, "missing journals: {err}");
     assert_eq!(
         out.trim(),
-        "no cheaper proven offer for kind act from acc/m1/a1"
+        "no cheaper proven offer for kind act from acc/m1/a1 from_cost=unknown, left_out=0"
     );
     assert_eq!(
         answered(&args),
         json!({"version": 1, "answer": "not_enough_known", "kind": "act", "min_landed": 1,
-            "from": "acc/m1/a1"})
+            "from": "acc/m1/a1", "from_cost_unknown": true, "from_cost_unknown_pieces": 0})
     );
 
     std::fs::write(&lessons, "{bad json\n").unwrap();
     let (ok, again, err) = run_owned(&args);
     assert!(ok, "a broken lesson line must not fail escalate: {err}");
     assert_eq!(again, out);
-    assert!(err.contains("line 1 is not read"), "{err}");
+    assert!(err.contains("line 1 is damaged"), "{err}");
 }

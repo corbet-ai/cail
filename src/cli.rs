@@ -41,15 +41,16 @@ pub enum LearnCommand {
     Suggest(SuggestArgs),
     /// Name a cheaper proven offer to retry a failed offer on
     ///
-    /// The failed offer's own best-known cost per landed piece is the bar
-    /// (under the same --kind/--tier filter); only a candidate strictly cheaper
-    /// than that bar qualifies, and the failed offer itself is never returned.
-    /// When the failed offer has no row, or its cost is unknown, any proven
-    /// candidate qualifies. Ties go to fewer attempts, then to the
-    /// lexicographically smallest offer, as in `suggest`. --json prints a
-    /// versioned answer, `offer`, `not_enough_known` or `none_cheaper`; with
-    /// nothing qualifying the human output prints
-    /// `no cheaper proven offer for kind <kind> from <offer>`. Both exit 0.
+    /// The failed offer's own cost per landed piece is the bar (under the same
+    /// --kind/--tier filter): only a candidate strictly cheaper than it
+    /// qualifies, and the failed offer itself is never returned. An incomplete
+    /// figure, or none, is no bar: any proven candidate with a complete figure
+    /// then qualifies, and the answer says that the cost of the failed offer is
+    /// unknown. Ties go to fewer attempts, then to the lexicographically
+    /// smallest offer, as in `suggest`. --json prints a versioned answer,
+    /// `offer`, `not_enough_known` or `none_cheaper`, the last only where both
+    /// sides are complete; with nothing to name the human output prints
+    /// `no cheaper proven offer for kind <kind> from <offer>`. All exit 0.
     Escalate(EscalateArgs),
     /// Add a lesson to the journal
     Add(AddArgs),
@@ -240,8 +241,11 @@ fn run_add(args: AddArgs) -> ExitCode {
 }
 
 fn run_list(args: ListArgs) -> ExitCode {
-    let lessons = match readable_lessons(&args.lessons) {
-        Ok(lessons) => lessons,
+    let lessons = match crate::lessons::read(&args.lessons) {
+        Ok(journal) => {
+            say_left_out(&args.lessons, &journal);
+            journal.records
+        }
         Err(err) => {
             eprintln!("{err:#}");
             return ExitCode::from(1);
@@ -272,6 +276,7 @@ fn run_list(args: ListArgs) -> ExitCode {
 }
 
 fn run_verify(args: VerifyArgs) -> ExitCode {
+    // Reading names each line that is no lesson.
     let journal = match crate::lessons::read(&args.lessons) {
         Ok(journal) => journal,
         Err(err) => {
@@ -279,41 +284,33 @@ fn run_verify(args: VerifyArgs) -> ExitCode {
             return ExitCode::from(1);
         }
     };
-    if journal.broken.is_empty() {
-        println!("lessons ok: {}", journal.lessons.len());
-        return ExitCode::SUCCESS;
+    if crate::lessons::left_out(&journal) > 0 {
+        say_left_out(&args.lessons, &journal);
+        return ExitCode::from(1);
     }
-    for broken in &journal.broken {
-        eprintln!(
-            "{}:{}: {}",
-            args.lessons.display(),
-            broken.line,
-            broken.reason
-        );
-    }
-    ExitCode::from(1)
+    println!("lessons ok: {}", journal.records.len());
+    ExitCode::SUCCESS
 }
 
-/// The lessons that can be read. Each line that cannot is named on standard
-/// error, followed by their number.
-fn readable_lessons(path: &std::path::Path) -> Result<Vec<crate::lessons::Lesson>, anyhow::Error> {
-    let journal = crate::lessons::read(path)?;
-    for broken in &journal.broken {
+/// How many lines of the lesson journal were not read, on standard error.
+fn say_left_out(
+    path: &std::path::Path,
+    journal: &cfrgl::journal::Contents<crate::lessons::Lesson>,
+) {
+    let count = crate::lessons::left_out(journal);
+    if count > 0 {
         eprintln!(
-            "warning: {}: line {} is not read: {}",
-            path.display(),
-            broken.line,
-            broken.reason
+            "warning: {}: {count} lesson line(s) not read",
+            path.display()
         );
     }
-    if !journal.broken.is_empty() {
-        eprintln!(
-            "warning: {}: {} lesson line(s) not read",
-            path.display(),
-            journal.broken.len()
-        );
+}
+
+/// The count of lesson lines that were not read, in the answer where there are any.
+fn count_in(answer: &mut serde_json::Value, not_read: usize) {
+    if not_read > 0 {
+        answer["lessons_not_read"] = not_read.into();
     }
-    Ok(journal.lessons)
 }
 
 /// caiu's figures for the journals, with standard error told what no row shows.
@@ -339,8 +336,9 @@ fn with_lessons(
     rows: Vec<caiu::report::SummaryRow>,
     lessons_path: &std::path::Path,
 ) -> Result<Vec<Row>, anyhow::Error> {
-    let lessons = readable_lessons(lessons_path)?;
-    let counts = crate::lessons::counts(&lessons);
+    let journal = crate::lessons::read(lessons_path)?;
+    say_left_out(lessons_path, &journal);
+    let counts = crate::lessons::counts(&journal.records);
     Ok(rows
         .into_iter()
         .map(|figures| {
@@ -425,11 +423,17 @@ fn table_line(row: &Row) -> String {
 }
 
 fn run_suggest(args: SuggestArgs) -> ExitCode {
-    // The lessons do not affect the choice: a broken line is only named.
-    if let Err(err) = readable_lessons(&args.lessons) {
-        eprintln!("{err:#}");
-        return ExitCode::from(1);
-    }
+    // The lessons do not affect the choice: a broken line is named and counted.
+    let not_read = match crate::lessons::read(&args.lessons) {
+        Ok(journal) => {
+            say_left_out(&args.lessons, &journal);
+            crate::lessons::left_out(&journal)
+        }
+        Err(err) => {
+            eprintln!("{err:#}");
+            return ExitCode::from(1);
+        }
+    };
     let rows = match figures(
         &args.runs,
         &args.results,
@@ -452,12 +456,13 @@ fn run_suggest(args: SuggestArgs) -> ExitCode {
             }
         };
     if args.json {
-        let value = crate::suggest::answer(
+        let mut value = crate::suggest::answer(
             &args.kind,
             args.tier.as_deref(),
             min_landed,
             suggestion.as_ref(),
         );
+        count_in(&mut value, not_read);
         match serde_json::to_string_pretty(&value) {
             Ok(text) => println!("{text}"),
             Err(err) => {
@@ -498,11 +503,17 @@ fn incomplete_mark(cost_unknown_pieces: usize) -> String {
 }
 
 fn run_escalate(args: EscalateArgs) -> ExitCode {
-    // The lessons do not affect the choice: a broken line is only named.
-    if let Err(err) = readable_lessons(&args.lessons) {
-        eprintln!("{err:#}");
-        return ExitCode::from(1);
-    }
+    // The lessons do not affect the choice: a broken line is named and counted.
+    let not_read = match crate::lessons::read(&args.lessons) {
+        Ok(journal) => {
+            say_left_out(&args.lessons, &journal);
+            crate::lessons::left_out(&journal)
+        }
+        Err(err) => {
+            eprintln!("{err:#}");
+            return ExitCode::from(1);
+        }
+    };
     let rows = match figures(
         &args.runs,
         &args.results,
@@ -530,14 +541,13 @@ fn run_escalate(args: EscalateArgs) -> ExitCode {
         }
     };
     if args.json {
-        let value = crate::suggest::escalation_answer(
-            &rows,
+        let mut value = crate::suggest::escalation_answer(
             &args.kind,
             args.tier.as_deref(),
             min_landed,
-            &args.failed_offer,
-            escalation.as_ref(),
+            &escalation,
         );
+        count_in(&mut value, not_read);
         match serde_json::to_string_pretty(&value) {
             Ok(text) => println!("{text}"),
             Err(err) => {
@@ -546,16 +556,22 @@ fn run_escalate(args: EscalateArgs) -> ExitCode {
             }
         }
     } else {
-        match escalation {
-            Some(e) => {
+        // A comparison without the failed offer's cost says so.
+        let unknown = escalation
+            .from_left_out
+            .map_or_else(String::new, |left_out| {
+                format!(" from_cost=unknown, left_out={left_out}")
+            });
+        match &escalation.found {
+            crate::suggest::Found::Offer(e) => {
                 let rate = e
                     .first_pass_rate
                     .map_or_else(|| "-".to_string(), |v| format!("{v:.1}%"));
                 println!(
-                    "escalate kind={} tier={} from={} to={} cost_per_landed={:.4} landed={} first_pass_rate={}{}",
+                    "escalate kind={} tier={} from={} to={} cost_per_landed={:.4} landed={} first_pass_rate={}{}{unknown}",
                     e.kind,
                     e.tier,
-                    e.from,
+                    escalation.from,
                     e.offer,
                     e.cost_per_landed,
                     e.landed_pieces,
@@ -563,9 +579,9 @@ fn run_escalate(args: EscalateArgs) -> ExitCode {
                     incomplete_mark(e.cost_unknown_pieces)
                 );
             }
-            None => println!(
-                "no cheaper proven offer for kind {} from {}",
-                args.kind, args.failed_offer
+            crate::suggest::Found::NoneCheaper | crate::suggest::Found::NotEnoughKnown => println!(
+                "no cheaper proven offer for kind {} from {}{unknown}",
+                args.kind, escalation.from
             ),
         }
     }

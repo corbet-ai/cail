@@ -185,12 +185,12 @@ fn verify_rejects_malformed_and_unknown_field_with_path_line() {
     let (ok, _out, err) = run(&["learn", "verify", "--lessons", &path_str(&lessons)]);
     assert!(!ok, "unknown field must fail verify");
     assert!(err.contains(&path_str(&lessons)), "{err}");
-    assert!(err.contains(":2"), "{err}");
+    assert!(err.contains("line 2 is damaged"), "{err}");
 
     std::fs::write(&lessons, "{bad json\n").unwrap();
     let (ok, _out, err) = run(&["learn", "verify", "--lessons", &path_str(&lessons)]);
     assert!(!ok, "malformed line must fail verify");
-    assert!(err.contains(":1"), "{err}");
+    assert!(err.contains("line 1 is damaged"), "{err}");
     assert!(err.contains("malformed JSON line"), "{err}");
 }
 
@@ -343,15 +343,17 @@ fn a_broken_lesson_line_is_named_and_counted_and_the_answer_stays() {
     let lessons = dir.path().join("lessons.jsonl");
     let unknown = GOOD.replace("\"ts\":1", "\"ts\":1,\"bogus\":1");
     let refused = GOOD.replace("\"act\"", "\"\"");
-    for tail in [
+    let damaged = "line 2 is damaged";
+    let unfinished = "unfinished last line ignored";
+    for (tail, warning) in [
         // Half written, and cut inside a character.
-        b"{\"kind\":\"ac".to_vec(),
-        b"{\"kind\":\"act\",\"lesson\":\"\xc3".to_vec(),
+        (b"{\"kind\":\"ac".to_vec(), unfinished),
+        (b"{\"kind\":\"act\",\"lesson\":\"\xc3".to_vec(), unfinished),
         // Finished lines that are no lesson.
-        b"{bad json\n".to_vec(),
-        format!("{unknown}\n").into_bytes(),
-        format!("{refused}\n").into_bytes(),
-        b"\xff\xfe\n".to_vec(),
+        (b"{bad json\n".to_vec(), damaged),
+        (format!("{unknown}\n").into_bytes(), damaged),
+        (format!("{refused}\n").into_bytes(), damaged),
+        (b"\xff\xfe\n".to_vec(), damaged),
     ] {
         for command in READING {
             std::fs::write(&lessons, format!("{GOOD}\n")).unwrap();
@@ -363,8 +365,17 @@ fn a_broken_lesson_line_is_named_and_counted_and_the_answer_stays() {
             std::fs::write(&lessons, &bytes).unwrap();
             let (ok, out, err) = over_fixture(dir.path(), &lessons, command);
             assert!(ok, "{command:?} {tail:?}: {err}");
-            assert_eq!(out, clean, "{command:?} {tail:?}");
-            assert!(err.contains("line 2 is not read"), "{command:?}: {err}");
+            if command.contains(&"--json") && command[0] != "report" {
+                // The answer itself says that a line was not read.
+                let parse = |text: &str| serde_json::from_str::<serde_json::Value>(text).unwrap();
+                let (mut answer, clean) = (parse(&out), parse(&clean));
+                let count = answer.as_object_mut().unwrap().remove("lessons_not_read");
+                assert_eq!(count, Some(1.into()), "{command:?}: {out}");
+                assert_eq!(answer, clean, "{command:?} {tail:?}");
+            } else {
+                assert_eq!(out, clean, "{command:?} {tail:?}");
+            }
+            assert!(err.contains(warning), "{command:?}: {err}");
             assert!(
                 err.contains("1 lesson line(s) not read"),
                 "{command:?}: {err}"
@@ -374,11 +385,11 @@ fn a_broken_lesson_line_is_named_and_counted_and_the_answer_stays() {
         }
         let (ok, _out, err) = run(&["learn", "verify", "--lessons", &path_str(&lessons)]);
         assert!(!ok, "verify must fail on {tail:?}");
-        assert!(err.contains(":2:"), "{err}");
+        assert!(err.contains(warning), "{err}");
         let (ok, out, err) = run(&["learn", "list", "--lessons", &path_str(&lessons)]);
         assert!(ok, "list: {err}");
         assert_eq!(out.lines().count(), 1, "{out}");
-        assert!(err.contains("line 2 is not read"), "{err}");
+        assert!(err.contains(warning), "{err}");
     }
 }
 
