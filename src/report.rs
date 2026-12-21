@@ -9,16 +9,16 @@
 //! Each order is attributed to its winning attempt's offer, and a `null`
 //! attempt cost makes the order's total cost incomplete.
 //!
-//! Learning believes a verdict only when it is bound to a commit; unbound ones
-//! are counted apart. An order landed when its latest bound verdict (max `ts`,
-//! ties by file order) is `LAND` and the factory does not report that attempt as
-//! never landed.
+//! Learning believes a verdict only when it is bound to a commit and an attempt
+//! (`caie` says what that takes); unbound ones are counted apart. An order
+//! landed when its latest bound verdict (max `ts`, ties by file order) is `LAND`
+//! and the factory does not report that attempt as never landed.
 
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, HashSet};
 use std::path::Path;
 
 use anyhow::{Context, Result};
-use caie::{Event, OutcomeEvent, VerdictEvent};
+use caie::Event;
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Deserialize)]
@@ -110,17 +110,6 @@ fn read_jsonl(path: &Path, out: &mut Vec<Entry>) -> Result<()> {
     Ok(())
 }
 
-/// Whether `outcome` reports on the attempt `verdict` reviewed: the same request,
-/// or, for a bound verdict that names none, the same reviewed commits.
-fn same_attempt(verdict: &VerdictEvent, outcome: &OutcomeEvent) -> bool {
-    match &verdict.request_id {
-        Some(request) => *request == outcome.request_id,
-        None => outcome.review.as_ref().is_some_and(|review| {
-            verdict.base.as_ref() == Some(&review.base) && verdict.tip.as_ref() == Some(&review.tip)
-        }),
-    }
-}
-
 fn median(mut values: Vec<f64>) -> f64 {
     values.sort_by(|a, b| a.total_cmp(b));
     let n = values.len();
@@ -185,8 +174,8 @@ fn entry_row_key(e: &Entry) -> (String, String, String) {
 /// reported none (`null` is never summed as `0.0`). The latest bound verdict
 /// (max `ts`, ties by file order) decides landed, so a later `FIX`
 /// overrides an earlier `LAND`; a `LAND` whose attempt never landed does not
-/// land the order. A never-landed outcome counts against each order that a
-/// verdict ties it to. Landed counts, landed cost, review rounds, never-landed
+/// land the order. A never-landed outcome counts against the order it names.
+/// Landed counts, landed cost, review rounds, never-landed
 /// attempts and unbound verdicts attach to the attributed offer.
 pub fn summarize_with_events(
     runs: &Path,
@@ -272,6 +261,10 @@ fn summarize_journal(runs: &Path, results: &Path, events: Vec<Event>) -> Result<
     }
     // Only a bound verdict judges. The latest one (max ts; ties broken by file
     // order) decides landed: a later FIX overrides an earlier LAND.
+    let failed: HashSet<&str> = never_landed
+        .iter()
+        .map(|outcome| outcome.request_id.as_str())
+        .collect();
     for v in &verdicts {
         let agg = orders.entry(v.order_id.clone()).or_default();
         if !v.is_bound() {
@@ -281,19 +274,16 @@ fn summarize_journal(runs: &Path, results: &Path, events: Vec<Event>) -> Result<
         agg.rounds += 1;
         if v.ts >= agg.latest_ts {
             agg.latest_ts = v.ts;
-            agg.landed = v.verdict == "LAND" && !never_landed.iter().any(|o| same_attempt(v, o));
+            agg.landed =
+                v.verdict == "LAND" && !v.request_id.as_deref().is_some_and(|r| failed.contains(r));
         }
     }
-    // An outcome names a request only; the verdicts say which order that was.
+    // An outcome names its order, so it counts even where no verdict line was written.
     for outcome in &never_landed {
-        let tied: BTreeSet<&str> = verdicts
-            .iter()
-            .filter(|v| same_attempt(v, outcome))
-            .map(|v| v.order_id.as_str())
-            .collect();
-        for order_id in tied {
-            orders.entry(order_id.to_owned()).or_default().never_landed += 1;
-        }
+        orders
+            .entry(outcome.order_id.clone())
+            .or_default()
+            .never_landed += 1;
     }
 
     // Attach order-level verdict aggregates to the attributed (kind, tier,
@@ -548,13 +538,13 @@ mod tests {
         write_lines(
             &events,
             &[
-                r#"{"order_id":"o-fix-after-land","verdict":"LAND","by":"r","ts":10,"base":"1111111111111111111111111111111111111111","tip":"2222222222222222222222222222222222222222"}"#,
-                r#"{"order_id":"o-fix-after-land","verdict":"FIX","by":"r","ts":20,"base":"1111111111111111111111111111111111111111","tip":"2222222222222222222222222222222222222222"}"#,
-                r#"{"order_id":"o-land-after-fix","verdict":"FIX","by":"r","ts":10,"base":"1111111111111111111111111111111111111111","tip":"2222222222222222222222222222222222222222"}"#,
-                r#"{"order_id":"o-land-after-fix","verdict":"LAND","by":"r","ts":20,"base":"1111111111111111111111111111111111111111","tip":"2222222222222222222222222222222222222222"}"#,
+                r#"{"order_id":"o-fix-after-land","verdict":"LAND","by":"r","ts":10,"base":"1111111111111111111111111111111111111111","tip":"2222222222222222222222222222222222222222","maker":"m","session_id":"s","request_id":"req-o-fix-after-land"}"#,
+                r#"{"order_id":"o-fix-after-land","verdict":"FIX","by":"r","ts":20,"base":"1111111111111111111111111111111111111111","tip":"2222222222222222222222222222222222222222","maker":"m","session_id":"s","request_id":"req-o-fix-after-land"}"#,
+                r#"{"order_id":"o-land-after-fix","verdict":"FIX","by":"r","ts":10,"base":"1111111111111111111111111111111111111111","tip":"2222222222222222222222222222222222222222","maker":"m","session_id":"s","request_id":"req-o-land-after-fix"}"#,
+                r#"{"order_id":"o-land-after-fix","verdict":"LAND","by":"r","ts":20,"base":"1111111111111111111111111111111111111111","tip":"2222222222222222222222222222222222222222","maker":"m","session_id":"s","request_id":"req-o-land-after-fix"}"#,
                 // Equal ts: the later line in the file wins, here FIX over LAND.
-                r#"{"order_id":"o-tie","verdict":"LAND","by":"r","ts":30,"base":"1111111111111111111111111111111111111111","tip":"2222222222222222222222222222222222222222"}"#,
-                r#"{"order_id":"o-tie","verdict":"FIX","by":"r","ts":30,"base":"1111111111111111111111111111111111111111","tip":"2222222222222222222222222222222222222222"}"#,
+                r#"{"order_id":"o-tie","verdict":"LAND","by":"r","ts":30,"base":"1111111111111111111111111111111111111111","tip":"2222222222222222222222222222222222222222","maker":"m","session_id":"s","request_id":"req-o-tie"}"#,
+                r#"{"order_id":"o-tie","verdict":"FIX","by":"r","ts":30,"base":"1111111111111111111111111111111111111111","tip":"2222222222222222222222222222222222222222","maker":"m","session_id":"s","request_id":"req-o-tie"}"#,
             ],
         );
         let rows = summarize_with_events(&runs, &missing, &events).unwrap();
@@ -582,7 +572,7 @@ mod tests {
         write_lines(
             &events,
             &[
-                r#"{"order_id":"o-mix","verdict":"LAND","by":"r","ts":10,"base":"1111111111111111111111111111111111111111","tip":"2222222222222222222222222222222222222222"}"#,
+                r#"{"order_id":"o-mix","verdict":"LAND","by":"r","ts":10,"base":"1111111111111111111111111111111111111111","tip":"2222222222222222222222222222222222222222","maker":"m","session_id":"s","request_id":"req-o-mix"}"#,
             ],
         );
         let rows = summarize_with_events(&runs, &missing, &events).unwrap();
@@ -607,8 +597,8 @@ mod tests {
         write_lines(
             &events,
             &[
-                r#"{"order_id":"o-1","verdict":"FIX","by":"r","ts":10,"base":"1111111111111111111111111111111111111111","tip":"2222222222222222222222222222222222222222"}"#,
-                r#"{"order_id":"o-1","verdict":"LAND","by":"r","ts":20,"base":"1111111111111111111111111111111111111111","tip":"2222222222222222222222222222222222222222"}"#,
+                r#"{"order_id":"o-1","verdict":"FIX","by":"r","ts":10,"base":"1111111111111111111111111111111111111111","tip":"2222222222222222222222222222222222222222","maker":"m","session_id":"s","request_id":"req-o-1"}"#,
+                r#"{"order_id":"o-1","verdict":"LAND","by":"r","ts":20,"base":"1111111111111111111111111111111111111111","tip":"2222222222222222222222222222222222222222","maker":"m","session_id":"s","request_id":"req-o-1"}"#,
             ],
         );
         let rows = summarize_with_events(&runs, &missing, &events).unwrap();
@@ -642,12 +632,12 @@ mod tests {
         write_lines(
             &events,
             &[
-                r#"{"order_id":"o-act","verdict":"LAND","by":"r","ts":10,"base":"1111111111111111111111111111111111111111","tip":"2222222222222222222222222222222222222222"}"#,
-                r#"{"order_id":"o-rote","verdict":"FIX","by":"r","ts":10,"base":"1111111111111111111111111111111111111111","tip":"2222222222222222222222222222222222222222"}"#,
-                r#"{"order_id":"o-fast","verdict":"LAND","by":"r","ts":10,"base":"1111111111111111111111111111111111111111","tip":"2222222222222222222222222222222222222222"}"#,
-                r#"{"order_id":"o-slow","verdict":"FIX","by":"r","ts":10,"base":"1111111111111111111111111111111111111111","tip":"2222222222222222222222222222222222222222"}"#,
+                r#"{"order_id":"o-act","verdict":"LAND","by":"r","ts":10,"base":"1111111111111111111111111111111111111111","tip":"2222222222222222222222222222222222222222","maker":"m","session_id":"s","request_id":"req-o-act"}"#,
+                r#"{"order_id":"o-rote","verdict":"FIX","by":"r","ts":10,"base":"1111111111111111111111111111111111111111","tip":"2222222222222222222222222222222222222222","maker":"m","session_id":"s","request_id":"req-o-rote"}"#,
+                r#"{"order_id":"o-fast","verdict":"LAND","by":"r","ts":10,"base":"1111111111111111111111111111111111111111","tip":"2222222222222222222222222222222222222222","maker":"m","session_id":"s","request_id":"req-o-fast"}"#,
+                r#"{"order_id":"o-slow","verdict":"FIX","by":"r","ts":10,"base":"1111111111111111111111111111111111111111","tip":"2222222222222222222222222222222222222222","maker":"m","session_id":"s","request_id":"req-o-slow"}"#,
                 // The slow tier gets a second review round only.
-                r#"{"order_id":"o-slow","verdict":"FIX","by":"r","ts":20,"base":"1111111111111111111111111111111111111111","tip":"2222222222222222222222222222222222222222"}"#,
+                r#"{"order_id":"o-slow","verdict":"FIX","by":"r","ts":20,"base":"1111111111111111111111111111111111111111","tip":"2222222222222222222222222222222222222222","maker":"m","session_id":"s","request_id":"req-o-slow"}"#,
             ],
         );
         let rows = summarize_with_events(&runs, &missing, &events).unwrap();

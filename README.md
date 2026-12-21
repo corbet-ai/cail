@@ -11,16 +11,17 @@
 The events journal is read through the `caie` crate: reviewer verdicts and the
 factory's final outcome of each attempt.
 
-- Only a verdict bound to a commit (`base` and `tip`) counts. An order landed
-  when its latest bound verdict is `LAND`.
-- That `LAND` does not count when the factory reports that its attempt never
-  landed. The verdict and the outcome meet by `request_id`; a verdict without
-  one meets the outcome that reviewed the same `base` and `tip`.
-- The report shows apart, per row, `never_landed` (attempts that never landed)
-  and `unbound_verdicts` (verdicts that name no commit).
+- Only a bound verdict counts: one with `base`, `tip`, `maker`, `session_id`
+  and `request_id`, `base` differing from `tip` (the rule is `caie`'s). An order
+  landed when its latest bound verdict is `LAND`.
+- That `LAND` does not count when the factory reports that its attempt
+  (`request_id`) never landed.
+- The report shows apart, per row, `never_landed` (attempts the factory reports
+  as never landed, counted against the order the outcome names) and
+  `unbound_verdicts` (verdicts that are not bound).
 
-An outcome carries no order id, so one that no verdict ties to an order changes
-nothing, and a landing is learned only from a bound verdict.
+A landing is learned only from a bound verdict: an outcome alone never lands an
+order.
 
 ## Commands
 

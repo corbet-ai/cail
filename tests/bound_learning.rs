@@ -25,25 +25,29 @@ fn journals(dir: &Path, runs: &[String]) -> (PathBuf, PathBuf, PathBuf) {
     (path, dir.join("no-results.jsonl"), dir.join("events.jsonl"))
 }
 
-fn verdict(events: &Path, order: &str, request: Option<&str>, tip: Option<&str>, ts: u64) {
-    let event = VerdictEvent {
-        base: tip.map(|_| BASE.into()),
-        tip: tip.map(Into::into),
-        request_id: request.map(Into::into),
-        ..VerdictEvent::new(order, "LAND", "reviewer", ts).unwrap()
-    };
+/// A `LAND` as a reviewer writes it: with `reviewed` (request, tip) on all five fields of a
+/// bound verdict, without it on none.
+fn verdict(events: &Path, order: &str, reviewed: Option<(&str, &str)>, ts: u64) {
+    let mut event = VerdictEvent::new(order, "LAND", "reviewer", ts).unwrap();
+    if let Some((request, tip)) = reviewed {
+        event.base = Some(BASE.into());
+        event.tip = Some(tip.into());
+        event.maker = Some("maker".into());
+        event.session_id = Some("session".into());
+        event.request_id = Some(request.into());
+    }
     append_verdict(events, &event).unwrap();
 }
 
-/// The factory's report on `request`, reviewed `LAND` at `tip`.
-fn outcome(events: &Path, request: &str, tip: &str, landed: bool) {
+/// The factory's report on `request` of `order`, reviewed `LAND` at `tip`.
+fn outcome(events: &Path, order: &str, request: &str, tip: &str, landed: bool) {
     let end = if landed {
         format!("\"landed_commit\":\"{LANDED}\"")
     } else {
         "\"not_landed_reason\":\"the check was red\"".to_owned()
     };
     let report = format!(
-        "{{\"version\":1,\"request_id\":\"{request}\",\"review\":{{\"verdict\":\"LAND\",\"base\":\"{BASE}\",\"tip\":\"{tip}\"}},{end}}}"
+        "{{\"version\":1,\"order_id\":\"{order}\",\"slice_id\":\"{order}-s1\",\"request_id\":\"{request}\",\"review\":{{\"verdict\":\"LAND\",\"base\":\"{BASE}\",\"tip\":\"{tip}\"}},{end}}}"
     );
     record_outcome(events, &OutcomeEvent::from_report(&report).unwrap(), 100).unwrap();
 }
@@ -58,8 +62,8 @@ fn only_bound_verdicts_count_and_unbound_ones_are_shown_apart() {
     let dir = tempfile::tempdir().unwrap();
     let runs = [run("o-1", "bound", 5.0), run("o-2", "unbound", 1.0)];
     let (runs, results, events) = journals(dir.path(), &runs);
-    verdict(&events, "o-1", Some("r-1"), Some(TIP), 1);
-    verdict(&events, "o-2", Some("r-2"), None, 2);
+    verdict(&events, "o-1", Some(("r-1", TIP)), 1);
+    verdict(&events, "o-2", None, 2);
 
     let rows = summarize_with_events(&runs, &results, &events).unwrap();
     let bound = row(&rows, "bound");
@@ -74,11 +78,27 @@ fn only_bound_verdicts_count_and_unbound_ones_are_shown_apart() {
 }
 
 #[test]
+fn an_old_verdict_with_base_and_tip_only_teaches_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let (runs, results, events) = journals(dir.path(), &[run("o-1", "m", 1.0)]);
+    std::fs::write(
+        &events,
+        format!(
+            "{{\"order_id\":\"o-1\",\"verdict\":\"LAND\",\"ts\":1,\"base\":\"{BASE}\",\"tip\":\"{TIP}\",\"request_id\":\"r-1\"}}\n"
+        ),
+    )
+    .unwrap();
+
+    let rows = summarize_with_events(&runs, &results, &events).unwrap();
+    assert_eq!((rows[0].landed_orders, rows[0].unbound_verdicts), (0, 1));
+}
+
+#[test]
 fn an_attempt_that_never_landed_is_not_landed_despite_land() {
     let dir = tempfile::tempdir().unwrap();
     let (runs, results, events) = journals(dir.path(), &[run("o-1", "m", 1.0)]);
-    verdict(&events, "o-1", Some("r-1"), Some(TIP), 1);
-    outcome(&events, "r-1", TIP, false);
+    verdict(&events, "o-1", Some(("r-1", TIP)), 1);
+    outcome(&events, "o-1", "r-1", TIP, false);
 
     let rows = summarize_with_events(&runs, &results, &events).unwrap();
     assert_eq!((rows[0].landed_orders, rows[0].never_landed), (0, 1));
@@ -91,45 +111,46 @@ fn a_later_attempt_that_lands_still_lands_the_order() {
     let dir = tempfile::tempdir().unwrap();
     let (runs, results, events) = journals(dir.path(), &[run("o-1", "m", 1.0)]);
     let second = "4444444444444444444444444444444444444444";
-    verdict(&events, "o-1", Some("r-1"), Some(TIP), 1);
-    outcome(&events, "r-1", TIP, false);
-    verdict(&events, "o-1", Some("r-2"), Some(second), 2);
-    outcome(&events, "r-2", second, true);
+    verdict(&events, "o-1", Some(("r-1", TIP)), 1);
+    outcome(&events, "o-1", "r-1", TIP, false);
+    verdict(&events, "o-1", Some(("r-2", second)), 2);
+    outcome(&events, "o-1", "r-2", second, true);
 
     let rows = summarize_with_events(&runs, &results, &events).unwrap();
     assert_eq!((rows[0].landed_orders, rows[0].never_landed), (1, 1));
 }
 
 #[test]
-fn a_verdict_without_request_id_is_matched_by_its_commits() {
+fn an_attempt_that_never_landed_counts_without_any_verdict_line() {
     let dir = tempfile::tempdir().unwrap();
     let (runs, results, events) = journals(dir.path(), &[run("o-1", "m", 1.0)]);
-    verdict(&events, "o-1", None, Some(TIP), 1);
-    outcome(&events, "r-1", TIP, false);
+    outcome(&events, "o-1", "r-1", TIP, false);
 
     let rows = summarize_with_events(&runs, &results, &events).unwrap();
     assert_eq!((rows[0].landed_orders, rows[0].never_landed), (0, 1));
 }
 
 #[test]
-fn outcomes_of_other_attempts_change_nothing() {
+fn outcomes_of_other_attempts_do_not_undo_a_landing() {
     let dir = tempfile::tempdir().unwrap();
     let (runs, results, events) = journals(dir.path(), &[run("o-1", "m", 1.0)]);
-    verdict(&events, "o-1", Some("r-1"), Some(TIP), 1);
-    outcome(&events, "r-1", TIP, true);
-    outcome(&events, "r-9", TIP, false);
+    verdict(&events, "o-1", Some(("r-1", TIP)), 1);
+    outcome(&events, "o-1", "r-1", TIP, true);
+    // Another attempt at the same order, and one at another order.
+    outcome(&events, "o-1", "r-2", TIP, false);
+    outcome(&events, "o-9", "r-9", TIP, false);
 
     let rows = summarize_with_events(&runs, &results, &events).unwrap();
-    assert_eq!((rows[0].landed_orders, rows[0].never_landed), (1, 0));
+    assert_eq!((rows[0].landed_orders, rows[0].never_landed), (1, 1));
 }
 
 #[test]
 fn the_report_prints_both_counts() {
     let dir = tempfile::tempdir().unwrap();
     let (runs, results, events) = journals(dir.path(), &[run("o-1", "m", 1.0)]);
-    verdict(&events, "o-1", Some("r-1"), Some(TIP), 1);
-    verdict(&events, "o-1", None, None, 2);
-    outcome(&events, "r-1", TIP, false);
+    verdict(&events, "o-1", Some(("r-1", TIP)), 1);
+    verdict(&events, "o-1", None, 2);
+    outcome(&events, "o-1", "r-1", TIP, false);
 
     let output = Command::new(env!("CARGO_BIN_EXE_cail"))
         .args(["learn", "report", "--runs"])
