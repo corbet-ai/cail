@@ -5,6 +5,8 @@
 //! and a known cost per landed order. There is no randomness and no wall
 //! clock: the same rows always give the same suggestion.
 
+use anyhow::Result;
+
 use crate::report::SummaryRow;
 
 /// The cheapest proven offer for one kind (and tier).
@@ -24,16 +26,18 @@ pub struct Suggestion {
 /// Rows are filtered to `kind` (and `tier` when given), then to those with
 /// `landed_orders >= min_landed` and a known `cost_per_landed_order`. The
 /// winner has the lowest `cost_per_landed_order`; ties go to the lowest
-/// `attempts`, then the lexicographically smallest `offer`. `None` when
+/// `attempts`, then the lexicographically smallest `offer`. `Ok(None)` when
 /// nothing qualifies; callers print `null` (`--json`) or
-/// `no proven offer yet for kind …` (human).
+/// `no proven offer yet for kind …` (human). The `Result` leaves room for
+/// checks that can fail without changing this signature.
 pub fn suggest(
     rows: &[SummaryRow],
     kind: &str,
     tier: Option<&str>,
     min_landed: usize,
-) -> Option<Suggestion> {
-    rows.iter()
+) -> Result<Option<Suggestion>> {
+    Ok(rows
+        .iter()
         .filter(|r| r.kind == kind)
         .filter(|r| tier.is_none_or(|t| r.tier == t))
         .filter(|r| r.landed_orders >= min_landed)
@@ -51,7 +55,7 @@ pub fn suggest(
             cost_per_landed_order: cost,
             landed_orders: row.landed_orders,
             first_pass_rate: row.first_pass_rate,
-        })
+        }))
 }
 
 #[cfg(test)]
@@ -94,7 +98,9 @@ mod tests {
             landed(row("act", "fast", "b", 1), 3, 1.5),
             landed(row("act", "fast", "c", 1), 5, 2.5),
         ];
-        let s = suggest(&rows, "act", None, 1).unwrap();
+        let s = suggest(&rows, "act", None, 1)
+            .unwrap()
+            .expect("a suggestion");
         assert_eq!(s.offer, "b", "{s:?}");
         assert_eq!(s.cost_per_landed_order, 1.5, "{s:?}");
         assert_eq!(s.landed_orders, 3, "{s:?}");
@@ -109,14 +115,18 @@ mod tests {
         more.cost_per_landed_order = Some(1.0);
         more.landed_orders = 1;
         // Equal cost: the larger attempt count loses even with a smaller name.
-        let s = suggest(&[more.clone(), fewer.clone()], "act", None, 1).unwrap();
+        let s = suggest(&[more.clone(), fewer.clone()], "act", None, 1)
+            .unwrap()
+            .expect("a suggestion");
         assert_eq!(s.offer, "z", "{s:?}");
 
         // Equal cost and attempts: the lexicographically smallest offer wins.
         let mut alpha = row("act", "fast", "alpha", 2);
         alpha.cost_per_landed_order = Some(1.0);
         alpha.landed_orders = 1;
-        let s = suggest(&[fewer, alpha], "act", None, 1).unwrap();
+        let s = suggest(&[fewer, alpha], "act", None, 1)
+            .unwrap()
+            .expect("a suggestion");
         assert_eq!(s.offer, "alpha", "{s:?}");
     }
 
@@ -126,10 +136,10 @@ mod tests {
             landed(row("act", "fast", "a", 1), 2, 1.0),
             row("act", "fast", "b", 1),
         ];
-        assert!(suggest(&rows, "act", None, 3).is_none());
+        assert!(suggest(&rows, "act", None, 3).unwrap().is_none());
         // Kind and tier filters: no row of this tier qualifies.
-        assert!(suggest(&rows, "act", Some("slow"), 1).is_none());
-        assert!(suggest(&rows, "other", None, 1).is_none());
+        assert!(suggest(&rows, "act", Some("slow"), 1).unwrap().is_none());
+        assert!(suggest(&rows, "other", None, 1).unwrap().is_none());
     }
 
     #[test]
@@ -138,7 +148,35 @@ mod tests {
             landed(row("act", "fast", "a", 1), 1, 5.0),
             landed(row("act", "slow", "b", 1), 1, 1.0),
         ];
-        assert_eq!(suggest(&rows, "act", None, 1).unwrap().offer, "b");
-        assert_eq!(suggest(&rows, "act", Some("fast"), 1).unwrap().offer, "a");
+        assert_eq!(
+            suggest(&rows, "act", None, 1)
+                .unwrap()
+                .expect("a suggestion")
+                .offer,
+            "b"
+        );
+        assert_eq!(
+            suggest(&rows, "act", Some("fast"), 1)
+                .unwrap()
+                .expect("a suggestion")
+                .offer,
+            "a"
+        );
+    }
+
+    #[test]
+    fn offer_with_no_landed_orders_in_the_kind_is_not_suggested() {
+        // The same offer name can carry landed orders in another kind; only
+        // this kind's row (with none landed) may be considered.
+        let rows = vec![
+            landed(row("act", "fast", "shared", 1), 4, 0.5),
+            row("rote", "fast", "shared", 1),
+            landed(row("rote", "fast", "other", 1), 1, 9.0),
+        ];
+        let s = suggest(&rows, "rote", None, 1)
+            .unwrap()
+            .expect("a suggestion");
+        assert_eq!(s.offer, "other", "{s:?}");
+        assert!(suggest(&rows[..2], "rote", None, 1).unwrap().is_none());
     }
 }

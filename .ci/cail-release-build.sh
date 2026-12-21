@@ -20,7 +20,7 @@ cd "$work"
 export CARGO_TARGET_DIR="$work/target"
 # No compiler cache or wrapper of the job's environment may touch the release's bytes: the same commit must give the same file on any
 # machine (a rebuild by a reviewer compares the checksum).
-export RUSTC_WRAPPER='' RUSTC_WORKSPACE_WRAPPER='' CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER='' CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER=''
+export RUSTC_WRAPPER='' RUSTC_WORKSPACE_WRAPPER='' CARGO_BUILD_RUSTC_WRAPPER='' CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER=''
 # The runner slot's cache profile sets CARGO_INCREMENTAL=1, which lays the code out differently: the release is never incremental.
 export CARGO_INCREMENTAL=0
 

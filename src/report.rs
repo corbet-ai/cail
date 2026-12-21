@@ -126,7 +126,8 @@ pub fn read_verdicts(path: &Path) -> Result<Vec<VerdictEvent>> {
         }
         let event: VerdictEvent = serde_json::from_str(trimmed)
             .with_context(|| format!("{}:{}: malformed JSON line", path.display(), idx + 1))?;
-        VerdictEvent::new(&event.order_id, &event.verdict, &event.by, event.ts)?;
+        VerdictEvent::new(&event.order_id, &event.verdict, &event.by, event.ts)
+            .with_context(|| format!("{}:{}", path.display(), idx + 1))?;
         out.push(event);
     }
     Ok(out)
@@ -187,6 +188,18 @@ fn entry_offer_key(e: &Entry) -> String {
         })
 }
 
+/// The row an entry belongs to: `kind` (else `bucket`, else `unknown`),
+/// `tier` (else empty), and the offer key.
+fn entry_row_key(e: &Entry) -> (String, String, String) {
+    let kind = e
+        .kind
+        .clone()
+        .or(e.bucket.clone())
+        .unwrap_or_else(|| "unknown".into());
+    let tier = e.tier.clone().unwrap_or_default();
+    (kind, tier, entry_offer_key(e))
+}
+
 /// Aggregate `runs` and `results` by `(kind, tier, offer)`, joining the
 /// `LAND`/`FIX` verdicts in `events` (which may be missing).
 ///
@@ -237,11 +250,13 @@ pub fn summarize_with_events(
         })
         .collect();
 
-    /// Per-order join state: attributed offer, summed known cost, whether any
-    /// completed attempt reported no cost, verdict rounds, and latest verdict.
+    /// Per-order join state: attributed `(kind, tier, offer)`, summed known
+    /// cost, whether any completed attempt reported no cost, verdict rounds,
+    /// and latest verdict. The row key matters as much as the offer: one offer
+    /// can run in several kinds or tiers.
     #[derive(Default)]
     struct OrderAgg {
-        offer: String,
+        row: (String, String, String),
         cost: Option<f64>,
         cost_incomplete: bool,
         rounds: usize,
@@ -253,10 +268,10 @@ pub fn summarize_with_events(
             continue;
         };
         let agg = orders.entry(order_id.to_owned()).or_default();
-        // The winning attempt's offer attributes the order; otherwise the
-        // first-seen non-start_failed offer stands.
-        if e.winner || (agg.offer.is_empty() && !is_start_failed(e)) {
-            agg.offer = entry_offer_key(e);
+        // The winning attempt's row attributes the order; otherwise the
+        // first-seen non-start_failed row stands.
+        if e.winner || (agg.row.2.is_empty() && !is_start_failed(e)) {
+            agg.row = entry_row_key(e);
         }
         if !is_start_failed(e) && !e.inflight {
             match e.cost {
@@ -281,20 +296,21 @@ pub fn summarize_with_events(
         orders.entry(order_id.clone()).or_default().landed = *landed;
     }
 
-    // Attach order-level verdict aggregates to the attributed offer:
-    // (landed orders, summed complete cost, cost-known landed orders) and
-    // (verdict rounds, orders) for review rounds per order.
-    let mut landed_by_offer: BTreeMap<String, (usize, f64, usize)> = BTreeMap::new();
-    let mut rounds_by_offer: BTreeMap<String, (usize, usize)> = BTreeMap::new();
+    // Attach order-level verdict aggregates to the attributed (kind, tier,
+    // offer) row: (landed orders, summed complete cost, cost-known landed
+    // orders) and (verdict rounds, orders) for review rounds per order.
+    type RowKey = (String, String, String);
+    let mut landed_by_row: BTreeMap<RowKey, (usize, f64, usize)> = BTreeMap::new();
+    let mut rounds_by_row: BTreeMap<RowKey, (usize, usize)> = BTreeMap::new();
     for agg in orders.values() {
-        if agg.offer.is_empty() {
+        if agg.row.2.is_empty() {
             continue;
         }
-        let r = rounds_by_offer.entry(agg.offer.clone()).or_default();
+        let r = rounds_by_row.entry(agg.row.clone()).or_default();
         r.0 += agg.rounds;
         r.1 += 1;
         if agg.landed {
-            let l = landed_by_offer.entry(agg.offer.clone()).or_default();
+            let l = landed_by_row.entry(agg.row.clone()).or_default();
             l.0 += 1;
             if !agg.cost_incomplete
                 && let Some(c) = agg.cost
@@ -325,22 +341,12 @@ pub fn summarize_with_events(
         if is_start_failed(&e) {
             continue;
         }
-        let kind = e
-            .kind
-            .clone()
-            .or(e.bucket.clone())
-            .unwrap_or_else(|| "unknown".into());
-        let tier = e.tier.clone().unwrap_or_default();
+        let (kind, tier, offer) = entry_row_key(&e);
         let account = e
             .account
             .clone()
             .or_else(|| e.source.clone())
             .unwrap_or_else(|| "unknown".into());
-        let offer = e
-            .offer
-            .clone()
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| format!("{account}/{}", e.model));
         let slot = groups.entry((kind, tier, offer)).or_default();
         slot.account = account;
         slot.model = e.model.clone();
@@ -368,8 +374,9 @@ pub fn summarize_with_events(
     Ok(groups
         .into_iter()
         .map(|((kind, tier, offer), acc)| {
-            let landed = landed_by_offer.get(&offer).copied().unwrap_or_default();
-            let rounds = rounds_by_offer.get(&offer).copied().unwrap_or_default();
+            let key = (kind.clone(), tier.clone(), offer.clone());
+            let landed = landed_by_row.get(&key).copied().unwrap_or_default();
+            let rounds = rounds_by_row.get(&key).copied().unwrap_or_default();
             SummaryRow {
                 kind,
                 tier,
@@ -615,6 +622,58 @@ mod tests {
         assert_eq!(winner.review_rounds_per_order, 2.0, "{winner:?}");
         assert_eq!(loser.landed_orders, 0, "{loser:?}");
         assert_eq!(loser.review_rounds_per_order, 0.0, "{loser:?}");
+    }
+
+    #[test]
+    fn same_offer_in_two_kinds_and_tiers_keeps_landed_and_rounds_separate() {
+        let dir = tempfile::tempdir().unwrap();
+        let runs = dir.path().join("runs.jsonl");
+        let events = dir.path().join("events.jsonl");
+        let missing = dir.path().join("missing.jsonl");
+        write_lines(
+            &runs,
+            &[
+                // One offer, two kinds: act lands, rote does not.
+                r#"{"kind":"act","tier":"fast","account":"acc","offer":"acc/m1/a1","order_id":"o-act","model":"m1","attempt":1,"pass":true,"seconds":1.0,"cost":2.0,"winner":true}"#,
+                r#"{"kind":"rote","tier":"fast","account":"acc","offer":"acc/m1/a1","order_id":"o-rote","model":"m1","attempt":1,"pass":false,"seconds":1.0,"cost":4.0,"winner":true}"#,
+                // One offer, two tiers of act: fast lands, slow does not.
+                r#"{"kind":"act","tier":"fast","account":"acc","offer":"acc/m2/a2","order_id":"o-fast","model":"m2","attempt":1,"pass":true,"seconds":1.0,"cost":1.0,"winner":true}"#,
+                r#"{"kind":"act","tier":"slow","account":"acc","offer":"acc/m2/a2","order_id":"o-slow","model":"m2","attempt":1,"pass":true,"seconds":1.0,"cost":8.0,"winner":true}"#,
+            ],
+        );
+        write_lines(
+            &events,
+            &[
+                r#"{"order_id":"o-act","verdict":"LAND","by":"r","ts":10}"#,
+                r#"{"order_id":"o-rote","verdict":"FIX","by":"r","ts":10}"#,
+                r#"{"order_id":"o-fast","verdict":"LAND","by":"r","ts":10}"#,
+                r#"{"order_id":"o-slow","verdict":"FIX","by":"r","ts":10}"#,
+                // The slow tier gets a second review round only.
+                r#"{"order_id":"o-slow","verdict":"FIX","by":"r","ts":20}"#,
+            ],
+        );
+        let rows = summarize_with_events(&runs, &missing, &events).unwrap();
+        let row = |kind: &str, tier: &str, offer: &str| {
+            rows.iter()
+                .find(|r| r.kind == kind && r.tier == tier && r.offer == offer)
+                .unwrap_or_else(|| panic!("no {kind}/{tier}/{offer} in {rows:?}"))
+                .clone()
+        };
+        let act = row("act", "fast", "acc/m1/a1");
+        assert_eq!(act.landed_orders, 1, "{act:?}");
+        assert_eq!(act.cost_per_landed_order, Some(2.0), "{act:?}");
+        assert_eq!(act.review_rounds_per_order, 1.0, "{act:?}");
+        let rote = row("rote", "fast", "acc/m1/a1");
+        assert_eq!(rote.landed_orders, 0, "{rote:?}");
+        assert_eq!(rote.cost_per_landed_order, None, "{rote:?}");
+        assert_eq!(rote.review_rounds_per_order, 1.0, "{rote:?}");
+        let fast = row("act", "fast", "acc/m2/a2");
+        assert_eq!(fast.landed_orders, 1, "{fast:?}");
+        assert_eq!(fast.review_rounds_per_order, 1.0, "{fast:?}");
+        let slow = row("act", "slow", "acc/m2/a2");
+        assert_eq!(slow.landed_orders, 0, "{slow:?}");
+        assert_eq!(slow.cost_per_landed_order, None, "{slow:?}");
+        assert_eq!(slow.review_rounds_per_order, 2.0, "{slow:?}");
     }
 
     #[test]

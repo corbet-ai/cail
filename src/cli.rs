@@ -265,7 +265,8 @@ fn run_report(args: ReportArgs) -> ExitCode {
         }
     } else {
         println!(
-            "kind tier offer attempts passed first_pass_rate median_s cost_per_passed_gate landed cost_per_landed_order rounds lessons"
+            "kind tier offer attempts passed first_pass_rate median_s \
+             cost_per_passed_gate landed cost_per_landed_order rounds lessons"
         );
         for row in &rows {
             let rate = row
@@ -312,7 +313,14 @@ fn run_suggest(args: SuggestArgs) -> ExitCode {
         }
     };
     let min_landed = usize::try_from(args.min_landed).unwrap_or(usize::MAX);
-    let suggestion = crate::suggest::suggest(&rows, &args.kind, args.tier.as_deref(), min_landed);
+    let suggestion =
+        match crate::suggest::suggest(&rows, &args.kind, args.tier.as_deref(), min_landed) {
+            Ok(suggestion) => suggestion,
+            Err(err) => {
+                eprintln!("{err:#}");
+                return ExitCode::from(1);
+            }
+        };
     if args.json {
         match suggestion {
             Some(s) => {
