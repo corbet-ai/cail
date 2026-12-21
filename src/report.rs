@@ -3,7 +3,9 @@
 //! (read through `caie`).
 //!
 //! Reads are read-only: missing files yield no entries, and a malformed
-//! line errors with its path and line number. In-flight intent lines
+//! line of the run or eval journal errors with its path and line number. A
+//! broken line of the events journal is named on standard error and left out,
+//! and lines of the old form are said there. In-flight intent lines
 //! collapse with their completed twin, `start_failed` lines are excluded
 //! from every count, and a `null` cost is unknown (never summed as 0.0).
 //! Each order is attributed to its winning attempt's offer, and a `null`
@@ -12,7 +14,8 @@
 //! Learning believes a verdict only when it is bound to a commit and an attempt
 //! (`caie` says what that takes); unbound ones are counted apart. An order
 //! landed when its latest bound verdict (max `ts`, ties by file order) is `LAND`
-//! and the factory does not report that attempt as never landed.
+//! and the factory does not report that attempt as never landed. However often
+//! the factory reports an attempt, it counts once (`caie::counting_outcomes`).
 
 use std::collections::{BTreeMap, HashSet};
 use std::path::Path;
@@ -174,7 +177,7 @@ fn entry_row_key(e: &Entry) -> (String, String, String) {
 /// reported none (`null` is never summed as `0.0`). The latest bound verdict
 /// (max `ts`, ties by file order) decides landed, so a later `FIX`
 /// overrides an earlier `LAND`; a `LAND` whose attempt never landed does not
-/// land the order. A never-landed outcome counts against the order it names.
+/// land the order. A never-landed attempt counts once against the order it names.
 /// Landed counts, landed cost, review rounds, never-landed
 /// attempts and unbound verdicts attach to the attributed offer.
 pub fn summarize_with_events(
@@ -182,7 +185,29 @@ pub fn summarize_with_events(
     results: &Path,
     events: &Path,
 ) -> Result<Vec<SummaryRow>> {
-    summarize_journal(runs, results, caie::load_events(events)?)
+    let journal = caie::load_events(events)?;
+    say_left_out(events, &journal);
+    summarize_journal(runs, results, journal)
+}
+
+/// Name on standard error what of the events journal at `path` is not of today's form.
+fn say_left_out(path: &Path, journal: &[Event]) {
+    let mut old = 0;
+    for event in journal {
+        match event {
+            Event::Broken(broken) => eprintln!(
+                "warning: {} line {}: {}, not counted",
+                path.display(),
+                broken.line,
+                broken.reason
+            ),
+            Event::OldVerdict(_) | Event::OldOutcome(_) => old += 1,
+            Event::Verdict(_) | Event::Outcome(_) => {}
+        }
+    }
+    if old > 0 {
+        eprintln!("note: {}: lines of the old form: {old}", path.display());
+    }
 }
 
 fn summarize_journal(runs: &Path, results: &Path, events: Vec<Event>) -> Result<Vec<SummaryRow>> {
@@ -190,16 +215,16 @@ fn summarize_journal(runs: &Path, results: &Path, events: Vec<Event>) -> Result<
     read_jsonl(runs, &mut raw_entries)?;
     read_jsonl(results, &mut raw_entries)?;
     let mut verdicts = Vec::new();
-    let mut never_landed = Vec::new();
-    for event in events {
-        match event {
-            Event::Verdict(verdict) => verdicts.push(verdict),
-            Event::Outcome(outcome) if outcome.not_landed_reason.is_some() => {
-                never_landed.push(outcome);
-            }
-            Event::Outcome(_) => {}
+    for event in &events {
+        if let Event::Verdict(verdict) | Event::OldVerdict(verdict) = event {
+            verdicts.push(verdict);
         }
     }
+    // One per request, and none where a landing was recorded.
+    let never_landed: Vec<_> = caie::counting_outcomes(&events)
+        .into_values()
+        .filter(|outcome| outcome.landed_commit.is_none())
+        .collect();
 
     let has_completed: HashSet<(String, u8, String)> = raw_entries
         .iter()
@@ -266,7 +291,11 @@ fn summarize_journal(runs: &Path, results: &Path, events: Vec<Event>) -> Result<
         .map(|outcome| outcome.request_id.as_str())
         .collect();
     for v in &verdicts {
-        let agg = orders.entry(v.order_id.clone()).or_default();
+        // A review outside a job belongs to no order.
+        let Some(order_id) = &v.order_id else {
+            continue;
+        };
+        let agg = orders.entry(order_id.clone()).or_default();
         if !v.is_bound() {
             agg.unbound += 1;
             continue;
@@ -665,7 +694,7 @@ mod tests {
     }
 
     #[test]
-    fn malformed_events_line_reports_path_and_line() {
+    fn a_malformed_events_line_does_not_fail_the_report() {
         let dir = tempfile::tempdir().unwrap();
         let events = dir.path().join("events.jsonl");
         std::fs::write(
@@ -673,15 +702,13 @@ mod tests {
             "{\"order_id\":\"o-1\",\"verdict\":\"LAND\",\"ts\":1}\n{oops}\n",
         )
         .unwrap();
-        let err = summarize_with_events(
+        let rows = summarize_with_events(
             &dir.path().join("missing.jsonl"),
             &dir.path().join("missing.jsonl"),
             &events,
         )
-        .unwrap_err();
-        let text = format!("{err:#}");
-        assert!(text.contains("events.jsonl:2"), "{text}");
-        assert!(text.contains("malformed JSON line"), "{text}");
+        .unwrap();
+        assert!(rows.is_empty(), "{rows:?}");
     }
 
     #[test]

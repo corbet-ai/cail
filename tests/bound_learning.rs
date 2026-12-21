@@ -28,7 +28,10 @@ fn journals(dir: &Path, runs: &[String]) -> (PathBuf, PathBuf, PathBuf) {
 /// A `LAND` as a reviewer writes it: with `reviewed` (request, tip) on all five fields of a
 /// bound verdict, without it on none.
 fn verdict(events: &Path, order: &str, reviewed: Option<(&str, &str)>, ts: u64) {
-    let mut event = VerdictEvent::new(order, "LAND", "reviewer", ts).unwrap();
+    let mut event = VerdictEvent::new("LAND", "reviewer", ts).unwrap();
+    event.order_id = Some(order.into());
+    event.slice_id = Some(format!("{order}-s1"));
+    event.request_id = Some(format!("{order}-ids-only-{ts}"));
     if let Some((request, tip)) = reviewed {
         event.base = Some(BASE.into());
         event.tip = Some(tip.into());
@@ -142,6 +145,58 @@ fn outcomes_of_other_attempts_do_not_undo_a_landing() {
 
     let rows = summarize_with_events(&runs, &results, &events).unwrap();
     assert_eq!((rows[0].landed_orders, rows[0].never_landed), (1, 1));
+}
+
+#[test]
+fn a_request_reported_twice_counts_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let (runs, results, events) = journals(dir.path(), &[run("o-1", "m", 1.0)]);
+    outcome(&events, "o-1", "r-1", TIP, false);
+    // The factory gives the slice up and sends the report again.
+    let closed = r#"{"version":1,"order_id":"o-1","slice_id":"o-1-s1","request_id":"r-1","not_landed_reason":"gave up","slice_closed":true}"#;
+    record_outcome(&events, &OutcomeEvent::from_report(closed).unwrap(), 101).unwrap();
+
+    let rows = summarize_with_events(&runs, &results, &events).unwrap();
+    assert_eq!(rows[0].never_landed, 1);
+}
+
+#[test]
+fn a_landing_recorded_after_a_report_that_did_not_land_counts() {
+    let dir = tempfile::tempdir().unwrap();
+    let (runs, results, events) = journals(dir.path(), &[run("o-1", "m", 1.0)]);
+    verdict(&events, "o-1", Some(("r-1", TIP)), 1);
+    outcome(&events, "o-1", "r-1", TIP, false);
+    outcome(&events, "o-1", "r-1", TIP, true);
+
+    let rows = summarize_with_events(&runs, &results, &events).unwrap();
+    assert_eq!((rows[0].landed_orders, rows[0].never_landed), (1, 0));
+}
+
+#[test]
+fn a_broken_line_is_named_and_the_report_still_comes() {
+    let dir = tempfile::tempdir().unwrap();
+    let (runs, results, events) = journals(dir.path(), &[run("o-1", "m", 1.0)]);
+    let old = "{\"order_id\":\"o-0\",\"verdict\":\"FIX\",\"ts\":1}";
+    std::fs::write(&events, format!("{{broken\n{old}\n")).unwrap();
+    verdict(&events, "o-1", Some(("r-1", TIP)), 1);
+
+    let output = Command::new(env!("CARGO_BIN_EXE_cail"))
+        .args(["learn", "report", "--json", "--runs"])
+        .arg(&runs)
+        .arg("--results")
+        .arg(&results)
+        .arg("--events")
+        .arg(&events)
+        .arg("--lessons")
+        .arg(dir.path().join("lessons.jsonl"))
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let said = String::from_utf8(output.stderr).unwrap();
+    assert!(said.contains("events.jsonl line 1:"), "{said}");
+    assert!(said.contains("lines of the old form: 1"), "{said}");
+    let rows: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(rows[0]["landed_orders"], 1);
 }
 
 #[test]
