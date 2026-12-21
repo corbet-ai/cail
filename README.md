@@ -10,7 +10,7 @@
 
 | Command | Status | Description |
 |---|---|---|
-| `cail learn report` | planned (exits 2 in this slice) | Report cost per accepted result per kind, tier, and offer |
+| `cail learn report` | partial: attempts/pass/cost-per-passed-gate; landed columns in slice 03 | Report cost per accepted result per kind, tier, and offer. Defaults read `u/runs.jsonl` and `b/results.jsonl` (read-only; missing files are empty inputs) |
 | `cail learn suggest` | planned (exits 2 in this slice) | Suggest a lesson from repeated gate failures |
 | `cail learn add` | planned (exits 2 in this slice) | Add a lesson to the journal |
 | `cail learn list` | planned (exits 2 in this slice) | List lessons from the journal |

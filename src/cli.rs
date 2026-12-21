@@ -45,10 +45,10 @@ pub struct ReportArgs {
     /// Path to the results journal
     #[arg(long, default_value = "b/results.jsonl")]
     pub results: PathBuf,
-    /// Path to the events journal
+    /// Path to the events journal (accepted, currently ignored; verdict columns are planned)
     #[arg(long, default_value = "u/events.jsonl")]
     pub events: PathBuf,
-    /// Path to the lesson journal
+    /// Path to the lesson journal (accepted, currently ignored)
     #[arg(long, default_value = "lessons.jsonl")]
     pub lessons: PathBuf,
     /// Emit JSON output
@@ -141,8 +141,8 @@ pub fn run() -> ExitCode {
 
 fn run_learn(args: LearnArgs) -> ExitCode {
     match args.command {
-        LearnCommand::Report(_)
-        | LearnCommand::Suggest(_)
+        LearnCommand::Report(report_args) => run_report(report_args),
+        LearnCommand::Suggest(_)
         | LearnCommand::Add(_)
         | LearnCommand::List(_)
         | LearnCommand::Verify(_) => {
@@ -150,6 +150,48 @@ fn run_learn(args: LearnArgs) -> ExitCode {
             ExitCode::from(2)
         }
     }
+}
+
+fn run_report(args: ReportArgs) -> ExitCode {
+    // --events and --lessons are accepted and ignored in this slice.
+    let rows = match crate::report::summarize(&args.runs, &args.results) {
+        Ok(rows) => rows,
+        Err(err) => {
+            eprintln!("{err:#}");
+            return ExitCode::from(1);
+        }
+    };
+    if args.json {
+        match serde_json::to_string_pretty(&rows) {
+            Ok(text) => println!("{text}"),
+            Err(err) => {
+                eprintln!("{err:#}");
+                return ExitCode::from(1);
+            }
+        }
+    } else {
+        println!("kind tier offer attempts passed first_pass_rate median_s cost_per_passed_gate");
+        for row in &rows {
+            let rate = row
+                .first_pass_rate
+                .map_or_else(|| "-".to_string(), |v| format!("{v:.1}"));
+            let cost = row
+                .cost_per_passed_gate
+                .map_or_else(|| "-".to_string(), |v| format!("{v:.4}"));
+            println!(
+                "{} {} {} {} {} {} {:.1} {}",
+                row.kind,
+                row.tier,
+                row.offer,
+                row.attempts,
+                row.total_passed,
+                rate,
+                row.median_seconds,
+                cost
+            );
+        }
+    }
+    ExitCode::SUCCESS
 }
 
 #[cfg(test)]
