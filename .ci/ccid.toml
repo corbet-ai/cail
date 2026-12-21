@@ -16,14 +16,18 @@ commands = [
 [jobs.verify]
 scheduler = "forgejo"
 runs_on = "linux"
-checks = ["cail-rust"]
+checks = ["cail-rust", "cail-release-build"]
 workflow = "ci"
 command = ["ccid:run-declared-checks"]
 
-# Release cut by cidr (tag cail-v<version>), never cached: the release run hands over CIDR_RELEASE_*.
+# Release cut by cidr (tag cail-v<version>), never cached: cidr supplies CIDR_RELEASE_*; under verify, a temporary dir and Cargo.toml version stand in.
 [checks.cail-release-build]
 kind = "commands"
-commands = [["bash", ".ci/cail-release-build.sh"]]
+commands = [[
+  "bash",
+  "-c",
+  '''set -eu; tmp=; trap '[ -z "$tmp" ] || rm -rf "$tmp"' EXIT; if [ -z "${CIDR_RELEASE_DIR:-}" ]; then tmp=$(mktemp -d); export CIDR_RELEASE_DIR="$tmp"; fi; export CIDR_RELEASE_PROGRAM="${CIDR_RELEASE_PROGRAM:-cail}"; export CIDR_RELEASE_VERSION="${CIDR_RELEASE_VERSION:-$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)}"; bash .ci/cail-release-build.sh''',
+]]
 cache = false
 
 [publish]

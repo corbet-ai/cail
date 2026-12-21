@@ -29,4 +29,7 @@ cargo fmt --all -- --check
 cargo test --locked --all-targets
 cargo clippy --all-targets --locked -- -D warnings
 cargo run --locked -- --version
+ccid check --repo . --check cail-release-build
 ```
+
+The `cail-release-build` check is part of the `verify` job: when `CIDR_RELEASE_*` are unset, it supplies a temporary output directory and the `Cargo.toml` version to `.ci/cail-release-build.sh`.
