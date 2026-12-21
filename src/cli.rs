@@ -62,7 +62,7 @@ pub struct ReportArgs {
     /// Path to the results journal
     #[arg(long, default_value = "b/results.jsonl")]
     pub results: PathBuf,
-    /// Path to the events journal with LAND/FIX verdicts
+    /// Path to the events journal with verdicts and outcomes
     #[arg(long, default_value = "u/events.jsonl")]
     pub events: PathBuf,
     /// Path to the lesson journal (counted per row)
@@ -81,7 +81,7 @@ pub struct SuggestArgs {
     /// Path to the results journal
     #[arg(long, default_value = "b/results.jsonl")]
     pub results: PathBuf,
-    /// Path to the events journal with LAND/FIX verdicts
+    /// Path to the events journal with verdicts and outcomes
     #[arg(long, default_value = "u/events.jsonl")]
     pub events: PathBuf,
     /// Path to the lesson journal (validated)
@@ -109,7 +109,7 @@ pub struct EscalateArgs {
     /// Path to the results journal
     #[arg(long, default_value = "b/results.jsonl")]
     pub results: PathBuf,
-    /// Path to the events journal with LAND/FIX verdicts
+    /// Path to the events journal with verdicts and outcomes
     #[arg(long, default_value = "u/events.jsonl")]
     pub events: PathBuf,
     /// Path to the lesson journal (validated)
@@ -309,7 +309,8 @@ fn run_report(args: ReportArgs) -> ExitCode {
     } else {
         println!(
             "kind tier offer attempts passed first_pass_rate median_s \
-             cost_per_passed_gate landed cost_per_landed_order rounds lessons"
+             cost_per_passed_gate landed cost_per_landed_order rounds lessons \
+             never_landed unbound_verdicts"
         );
         for row in &rows {
             let rate = row
@@ -322,7 +323,7 @@ fn run_report(args: ReportArgs) -> ExitCode {
                 .cost_per_landed_order
                 .map_or_else(|| "-".to_string(), |v| format!("{v:.4}"));
             println!(
-                "{} {} {} {} {} {} {:.1} {} {} {} {:.2} {}",
+                "{} {} {} {} {} {} {:.1} {} {} {} {:.2} {} {} {}",
                 row.kind,
                 row.tier,
                 row.offer,
@@ -334,7 +335,9 @@ fn run_report(args: ReportArgs) -> ExitCode {
                 row.landed_orders,
                 landed_cost,
                 row.review_rounds_per_order,
-                row.lessons
+                row.lessons,
+                row.never_landed,
+                row.unbound_verdicts
             );
         }
     }

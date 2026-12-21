@@ -1,18 +1,24 @@
 //! Per-kind, tier, and offer attempt rows over the run and eval journals,
-//! joined with reviewer verdicts from the events journal.
+//! joined with the reviewer verdicts and attempt outcomes of the events journal
+//! (read through `caie`).
 //!
 //! Reads are read-only: missing files yield no entries, and a malformed
 //! line errors with its path and line number. In-flight intent lines
 //! collapse with their completed twin, `start_failed` lines are excluded
 //! from every count, and a `null` cost is unknown (never summed as 0.0).
-//! Each order is attributed to its winning attempt's offer, its latest
-//! verdict (max `ts`, ties by file order) decides whether it landed, and a
-//! `null` attempt cost makes the order's total cost incomplete.
+//! Each order is attributed to its winning attempt's offer, and a `null`
+//! attempt cost makes the order's total cost incomplete.
+//!
+//! Learning believes a verdict only when it is bound to a commit; unbound ones
+//! are counted apart. An order landed when its latest bound verdict (max `ts`,
+//! ties by file order) is `LAND` and the factory does not report that attempt as
+//! never landed.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::Path;
 
 use anyhow::{Context, Result};
+use caie::{Event, OutcomeEvent, VerdictEvent};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Deserialize)]
@@ -74,63 +80,16 @@ pub struct SummaryRow {
     /// Mean total order cost over landed orders with complete cost; `None`
     /// when no landed order has a complete cost.
     pub cost_per_landed_order: Option<f64>,
-    /// Verdict events (`LAND` and `FIX`) per order, averaged over this
+    /// Bound verdicts (`LAND` and `FIX`) per order, averaged over this
     /// offer's orders; `0.0` when it has no orders.
     pub review_rounds_per_order: f64,
+    /// Attempts on this offer's orders that the factory reports as never landed.
+    pub never_landed: usize,
+    /// Verdicts on this offer's orders that name no commit; they count nowhere else.
+    pub unbound_verdicts: usize,
     /// Lessons in the lesson journal for this `(kind, tier, offer)`;
     /// `0` until the CLI joins the journal onto the rows.
     pub lessons: usize,
-}
-
-/// A reviewer verdict on one order: `LAND` (accepted) or `FIX` (another
-/// round needed). The line format of `u/events.jsonl`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct VerdictEvent {
-    pub order_id: String,
-    pub verdict: String,
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub by: String,
-    pub ts: u64,
-}
-
-impl VerdictEvent {
-    /// Validate one verdict: a non-empty order id and a `LAND`/`FIX` verdict.
-    pub fn new(order_id: &str, verdict: &str, by: &str, ts: u64) -> Result<Self> {
-        if order_id.trim().is_empty() {
-            anyhow::bail!("verdict order id must not be empty");
-        }
-        if verdict != "LAND" && verdict != "FIX" {
-            anyhow::bail!("verdict must be LAND or FIX, got {verdict:?}");
-        }
-        Ok(Self {
-            order_id: order_id.to_owned(),
-            verdict: verdict.to_owned(),
-            by: by.to_owned(),
-            ts,
-        })
-    }
-}
-
-/// Read verdict events from `path`; a missing file is an empty list.
-pub fn read_verdicts(path: &Path) -> Result<Vec<VerdictEvent>> {
-    if !path.exists() {
-        return Ok(Vec::new());
-    }
-    let text =
-        std::fs::read_to_string(path).with_context(|| format!("cannot read {}", path.display()))?;
-    let mut out = Vec::new();
-    for (idx, line) in text.lines().enumerate() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let event: VerdictEvent = serde_json::from_str(trimmed)
-            .with_context(|| format!("{}:{}: malformed JSON line", path.display(), idx + 1))?;
-        VerdictEvent::new(&event.order_id, &event.verdict, &event.by, event.ts)
-            .with_context(|| format!("{}:{}", path.display(), idx + 1))?;
-        out.push(event);
-    }
-    Ok(out)
 }
 
 fn read_jsonl(path: &Path, out: &mut Vec<Entry>) -> Result<()> {
@@ -149,6 +108,17 @@ fn read_jsonl(path: &Path, out: &mut Vec<Entry>) -> Result<()> {
         out.push(entry);
     }
     Ok(())
+}
+
+/// Whether `outcome` reports on the attempt `verdict` reviewed: the same request,
+/// or, for a bound verdict that names none, the same reviewed commits.
+fn same_attempt(verdict: &VerdictEvent, outcome: &OutcomeEvent) -> bool {
+    match &verdict.request_id {
+        Some(request) => *request == outcome.request_id,
+        None => outcome.review.as_ref().is_some_and(|review| {
+            verdict.base.as_ref() == Some(&review.base) && verdict.tip.as_ref() == Some(&review.tip)
+        }),
+    }
 }
 
 fn median(mut values: Vec<f64>) -> f64 {
@@ -201,7 +171,7 @@ fn entry_row_key(e: &Entry) -> (String, String, String) {
 }
 
 /// Aggregate `runs` and `results` by `(kind, tier, offer)`, joining the
-/// `LAND`/`FIX` verdicts in `events` (which may be missing).
+/// verdicts and outcomes in `events` (which may be missing).
 ///
 /// In-flight intent lines collapse with the completed line of the same
 /// `(order_id, attempt, offer)`; a lone in-flight line counts once.
@@ -212,19 +182,35 @@ fn entry_row_key(e: &Entry) -> (String, String, String) {
 /// Order join: an order is attributed to its winning attempt's offer,
 /// else the first-seen non-`start_failed` offer. Its total cost sums the
 /// completed attempts' reported costs and is incomplete when any of them
-/// reported none (`null` is never summed as `0.0`). The latest verdict
+/// reported none (`null` is never summed as `0.0`). The latest bound verdict
 /// (max `ts`, ties by file order) decides landed, so a later `FIX`
-/// overrides an earlier `LAND`. Landed counts, landed cost, and review
-/// rounds attach to the attributed offer.
+/// overrides an earlier `LAND`; a `LAND` whose attempt never landed does not
+/// land the order. A never-landed outcome counts against each order that a
+/// verdict ties it to. Landed counts, landed cost, review rounds, never-landed
+/// attempts and unbound verdicts attach to the attributed offer.
 pub fn summarize_with_events(
     runs: &Path,
     results: &Path,
     events: &Path,
 ) -> Result<Vec<SummaryRow>> {
+    summarize_journal(runs, results, caie::load_events(events)?)
+}
+
+fn summarize_journal(runs: &Path, results: &Path, events: Vec<Event>) -> Result<Vec<SummaryRow>> {
     let mut raw_entries = Vec::new();
     read_jsonl(runs, &mut raw_entries)?;
     read_jsonl(results, &mut raw_entries)?;
-    let verdicts = read_verdicts(events)?;
+    let mut verdicts = Vec::new();
+    let mut never_landed = Vec::new();
+    for event in events {
+        match event {
+            Event::Verdict(verdict) => verdicts.push(verdict),
+            Event::Outcome(outcome) if outcome.not_landed_reason.is_some() => {
+                never_landed.push(outcome);
+            }
+            Event::Outcome(_) => {}
+        }
+    }
 
     let has_completed: HashSet<(String, u8, String)> = raw_entries
         .iter()
@@ -251,8 +237,9 @@ pub fn summarize_with_events(
         .collect();
 
     /// Per-order join state: attributed `(kind, tier, offer)`, summed known
-    /// cost, whether any completed attempt reported no cost, verdict rounds,
-    /// and latest verdict. The row key matters as much as the offer: one offer
+    /// cost, whether any completed attempt reported no cost, bound verdict
+    /// rounds, what the latest bound verdict says, never-landed attempts and
+    /// unbound verdicts. The row key matters as much as the offer: one offer
     /// can run in several kinds or tiers.
     #[derive(Default)]
     struct OrderAgg {
@@ -260,7 +247,10 @@ pub fn summarize_with_events(
         cost: Option<f64>,
         cost_incomplete: bool,
         rounds: usize,
+        latest_ts: u64,
         landed: bool,
+        never_landed: usize,
+        unbound: usize,
     }
     let mut orders: BTreeMap<String, OrderAgg> = BTreeMap::new();
     for e in &entries {
@@ -280,28 +270,40 @@ pub fn summarize_with_events(
             }
         }
     }
-    // Latest verdict per order (max ts; ties broken by file order) decides
-    // landed: a later FIX overrides an earlier LAND.
-    let mut latest: BTreeMap<String, (u64, usize, bool)> = BTreeMap::new();
-    for (idx, v) in verdicts.iter().enumerate() {
-        let slot = latest.entry(v.order_id.clone()).or_insert((0, 0, false));
-        if (v.ts, idx) >= (slot.0, slot.1) {
-            *slot = (v.ts, idx, v.verdict == "LAND");
+    // Only a bound verdict judges. The latest one (max ts; ties broken by file
+    // order) decides landed: a later FIX overrides an earlier LAND.
+    for v in &verdicts {
+        let agg = orders.entry(v.order_id.clone()).or_default();
+        if !v.is_bound() {
+            agg.unbound += 1;
+            continue;
+        }
+        agg.rounds += 1;
+        if v.ts >= agg.latest_ts {
+            agg.latest_ts = v.ts;
+            agg.landed = v.verdict == "LAND" && !never_landed.iter().any(|o| same_attempt(v, o));
         }
     }
-    for v in &verdicts {
-        orders.entry(v.order_id.clone()).or_default().rounds += 1;
-    }
-    for (order_id, (_, _, landed)) in &latest {
-        orders.entry(order_id.clone()).or_default().landed = *landed;
+    // An outcome names a request only; the verdicts say which order that was.
+    for outcome in &never_landed {
+        let tied: BTreeSet<&str> = verdicts
+            .iter()
+            .filter(|v| same_attempt(v, outcome))
+            .map(|v| v.order_id.as_str())
+            .collect();
+        for order_id in tied {
+            orders.entry(order_id.to_owned()).or_default().never_landed += 1;
+        }
     }
 
     // Attach order-level verdict aggregates to the attributed (kind, tier,
     // offer) row: (landed orders, summed complete cost, cost-known landed
-    // orders) and (verdict rounds, orders) for review rounds per order.
+    // orders), (verdict rounds, orders) for review rounds per order, and
+    // (never-landed attempts, unbound verdicts).
     type RowKey = (String, String, String);
     let mut landed_by_row: BTreeMap<RowKey, (usize, f64, usize)> = BTreeMap::new();
     let mut rounds_by_row: BTreeMap<RowKey, (usize, usize)> = BTreeMap::new();
+    let mut apart_by_row: BTreeMap<RowKey, (usize, usize)> = BTreeMap::new();
     for agg in orders.values() {
         if agg.row.2.is_empty() {
             continue;
@@ -309,6 +311,9 @@ pub fn summarize_with_events(
         let r = rounds_by_row.entry(agg.row.clone()).or_default();
         r.0 += agg.rounds;
         r.1 += 1;
+        let apart = apart_by_row.entry(agg.row.clone()).or_default();
+        apart.0 += agg.never_landed;
+        apart.1 += agg.unbound;
         if agg.landed {
             let l = landed_by_row.entry(agg.row.clone()).or_default();
             l.0 += 1;
@@ -377,6 +382,7 @@ pub fn summarize_with_events(
             let key = (kind.clone(), tier.clone(), offer.clone());
             let landed = landed_by_row.get(&key).copied().unwrap_or_default();
             let rounds = rounds_by_row.get(&key).copied().unwrap_or_default();
+            let apart = apart_by_row.get(&key).copied().unwrap_or_default();
             SummaryRow {
                 kind,
                 tier,
@@ -401,6 +407,8 @@ pub fn summarize_with_events(
                 } else {
                     0.0
                 },
+                never_landed: apart.0,
+                unbound_verdicts: apart.1,
                 lessons: 0,
             }
         })
@@ -410,7 +418,7 @@ pub fn summarize_with_events(
 /// Summary without verdict events: every row has zero landed orders and no
 /// landed cost, as when the events journal is missing.
 pub fn summarize(runs: &Path, results: &Path) -> Result<Vec<SummaryRow>> {
-    summarize_with_events(runs, results, Path::new(""))
+    summarize_journal(runs, results, Vec::new())
 }
 
 #[cfg(test)]
@@ -524,18 +532,6 @@ mod tests {
     }
 
     #[test]
-    fn verdict_event_validation_rejects_empty_order_and_unknown_verdict() {
-        assert!(VerdictEvent::new("o-1", "LAND", "", 1).is_ok());
-        assert!(VerdictEvent::new("", "LAND", "", 1).is_err());
-        assert!(VerdictEvent::new("o-1", "MAYBE", "", 1).is_err());
-        // `by` defaults to empty when the line omits it.
-        let event: VerdictEvent =
-            serde_json::from_str(r#"{"order_id":"o-1","verdict":"FIX","ts":3}"#)
-                .expect("parse verdict");
-        assert_eq!(event.by, "");
-    }
-
-    #[test]
     fn latest_verdict_wins_and_equal_ts_breaks_by_file_order() {
         let dir = tempfile::tempdir().unwrap();
         let runs = dir.path().join("runs.jsonl");
@@ -552,13 +548,13 @@ mod tests {
         write_lines(
             &events,
             &[
-                r#"{"order_id":"o-fix-after-land","verdict":"LAND","by":"r","ts":10}"#,
-                r#"{"order_id":"o-fix-after-land","verdict":"FIX","by":"r","ts":20}"#,
-                r#"{"order_id":"o-land-after-fix","verdict":"FIX","by":"r","ts":10}"#,
-                r#"{"order_id":"o-land-after-fix","verdict":"LAND","by":"r","ts":20}"#,
+                r#"{"order_id":"o-fix-after-land","verdict":"LAND","by":"r","ts":10,"base":"1111111111111111111111111111111111111111","tip":"2222222222222222222222222222222222222222"}"#,
+                r#"{"order_id":"o-fix-after-land","verdict":"FIX","by":"r","ts":20,"base":"1111111111111111111111111111111111111111","tip":"2222222222222222222222222222222222222222"}"#,
+                r#"{"order_id":"o-land-after-fix","verdict":"FIX","by":"r","ts":10,"base":"1111111111111111111111111111111111111111","tip":"2222222222222222222222222222222222222222"}"#,
+                r#"{"order_id":"o-land-after-fix","verdict":"LAND","by":"r","ts":20,"base":"1111111111111111111111111111111111111111","tip":"2222222222222222222222222222222222222222"}"#,
                 // Equal ts: the later line in the file wins, here FIX over LAND.
-                r#"{"order_id":"o-tie","verdict":"LAND","by":"r","ts":30}"#,
-                r#"{"order_id":"o-tie","verdict":"FIX","by":"r","ts":30}"#,
+                r#"{"order_id":"o-tie","verdict":"LAND","by":"r","ts":30,"base":"1111111111111111111111111111111111111111","tip":"2222222222222222222222222222222222222222"}"#,
+                r#"{"order_id":"o-tie","verdict":"FIX","by":"r","ts":30,"base":"1111111111111111111111111111111111111111","tip":"2222222222222222222222222222222222222222"}"#,
             ],
         );
         let rows = summarize_with_events(&runs, &missing, &events).unwrap();
@@ -585,7 +581,9 @@ mod tests {
         );
         write_lines(
             &events,
-            &[r#"{"order_id":"o-mix","verdict":"LAND","by":"r","ts":10}"#],
+            &[
+                r#"{"order_id":"o-mix","verdict":"LAND","by":"r","ts":10,"base":"1111111111111111111111111111111111111111","tip":"2222222222222222222222222222222222222222"}"#,
+            ],
         );
         let rows = summarize_with_events(&runs, &missing, &events).unwrap();
         assert_eq!(rows.len(), 1, "{rows:?}");
@@ -609,8 +607,8 @@ mod tests {
         write_lines(
             &events,
             &[
-                r#"{"order_id":"o-1","verdict":"FIX","by":"r","ts":10}"#,
-                r#"{"order_id":"o-1","verdict":"LAND","by":"r","ts":20}"#,
+                r#"{"order_id":"o-1","verdict":"FIX","by":"r","ts":10,"base":"1111111111111111111111111111111111111111","tip":"2222222222222222222222222222222222222222"}"#,
+                r#"{"order_id":"o-1","verdict":"LAND","by":"r","ts":20,"base":"1111111111111111111111111111111111111111","tip":"2222222222222222222222222222222222222222"}"#,
             ],
         );
         let rows = summarize_with_events(&runs, &missing, &events).unwrap();
@@ -644,12 +642,12 @@ mod tests {
         write_lines(
             &events,
             &[
-                r#"{"order_id":"o-act","verdict":"LAND","by":"r","ts":10}"#,
-                r#"{"order_id":"o-rote","verdict":"FIX","by":"r","ts":10}"#,
-                r#"{"order_id":"o-fast","verdict":"LAND","by":"r","ts":10}"#,
-                r#"{"order_id":"o-slow","verdict":"FIX","by":"r","ts":10}"#,
+                r#"{"order_id":"o-act","verdict":"LAND","by":"r","ts":10,"base":"1111111111111111111111111111111111111111","tip":"2222222222222222222222222222222222222222"}"#,
+                r#"{"order_id":"o-rote","verdict":"FIX","by":"r","ts":10,"base":"1111111111111111111111111111111111111111","tip":"2222222222222222222222222222222222222222"}"#,
+                r#"{"order_id":"o-fast","verdict":"LAND","by":"r","ts":10,"base":"1111111111111111111111111111111111111111","tip":"2222222222222222222222222222222222222222"}"#,
+                r#"{"order_id":"o-slow","verdict":"FIX","by":"r","ts":10,"base":"1111111111111111111111111111111111111111","tip":"2222222222222222222222222222222222222222"}"#,
                 // The slow tier gets a second review round only.
-                r#"{"order_id":"o-slow","verdict":"FIX","by":"r","ts":20}"#,
+                r#"{"order_id":"o-slow","verdict":"FIX","by":"r","ts":20,"base":"1111111111111111111111111111111111111111","tip":"2222222222222222222222222222222222222222"}"#,
             ],
         );
         let rows = summarize_with_events(&runs, &missing, &events).unwrap();

@@ -147,6 +147,8 @@ mod tests {
             landed_orders: 0,
             cost_per_landed_order: None,
             review_rounds_per_order: 0.0,
+            never_landed: 0,
+            unbound_verdicts: 0,
             lessons: 0,
         }
     }

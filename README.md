@@ -4,13 +4,29 @@
 **Security and dependencies:** watched by Renovate (with OSV vulnerability alerts); an update is merged only when its tests pass. See the [security policy](SECURITY.md).
 <!-- ccid:security:end -->
 
-`cail` turns `cai` run and verdict journals plus a lesson journal into cost-per-accepted-result feedback per kind, tier, and offer, and into lesson suggestions. It reads the `cai` journals and owns the lesson journal.
+`cail` turns `cai` run and event journals plus a lesson journal into cost-per-accepted-result feedback per kind, tier, and offer, and into lesson suggestions. It reads the `cai` journals and owns the lesson journal.
+
+## What counts
+
+The events journal is read through the `caie` crate: reviewer verdicts and the
+factory's final outcome of each attempt.
+
+- Only a verdict bound to a commit (`base` and `tip`) counts. An order landed
+  when its latest bound verdict is `LAND`.
+- That `LAND` does not count when the factory reports that its attempt never
+  landed. The verdict and the outcome meet by `request_id`; a verdict without
+  one meets the outcome that reviewed the same `base` and `tip`.
+- The report shows apart, per row, `never_landed` (attempts that never landed)
+  and `unbound_verdicts` (verdicts that name no commit).
+
+An outcome carries no order id, so one that no verdict ties to an order changes
+nothing, and a landing is learned only from a bound verdict.
 
 ## Commands
 
 | Command | Status | Description |
 |---|---|---|
-| `cail learn report` | implemented | Report cost per accepted result per kind, tier, and offer, including landed orders, cost per landed order, review rounds per order from `LAND`/`FIX` verdicts, and a `lessons` count per row from the lesson journal. Defaults read `u/runs.jsonl`, `b/results.jsonl`, `u/events.jsonl`, and `lessons.jsonl` (read-only; missing files are empty inputs) |
+| `cail learn report` | implemented | Report cost per accepted result per kind, tier, and offer, including landed orders, cost per landed order, review rounds per order from bound `LAND`/`FIX` verdicts, never-landed attempts and unbound verdicts, and a `lessons` count per row from the lesson journal. Defaults read `u/runs.jsonl`, `b/results.jsonl`, `u/events.jsonl`, and `lessons.jsonl` (read-only; missing files are empty inputs) |
 | `cail learn suggest` | implemented | Name the cheapest proven offer for a kind (and optional tier) with at least `--min-landed` landed orders. Defaults read `u/runs.jsonl`, `b/results.jsonl`, and `u/events.jsonl`; the lesson journal is validated but does not affect the choice. With `--json`, no qualifying offer prints `null` and the human output prints `no proven offer yet for kind …`, both exiting 0 |
 | `cail learn escalate` | implemented | Name a cheaper proven offer to retry a failed offer on (`--kind`, `--failed-offer`, optional `--tier`, `--min-landed`). The failed offer's own best-known cost per landed order is the bar; only a candidate strictly cheaper than it qualifies and the failed offer is never returned (any proven candidate qualifies when the failed offer has no known cost). Defaults read `u/runs.jsonl`, `b/results.jsonl`, `u/events.jsonl`; the lesson journal is validated but does not affect the choice. Read-only and exit-0-always: with `--json`, nothing qualifying prints `null`, and the human output prints `no cheaper proven offer for kind … from …` |
 | `cail learn add` | implemented | Append a lesson to the journal (`--kind`, `--tier`, `--offer`, `--lesson`, `--by`, `--order-id`) and print `lesson recorded for kind=<k> offer=<o>` |
