@@ -21,6 +21,9 @@ pub struct Suggestion {
     pub cost_per_landed_order: f64,
     /// The landed pieces with a fully reported cost that the figure rests on.
     pub landed_pieces: usize,
+    /// Pieces left out of the figure because their cost is unknown: above zero
+    /// the figure is incomplete.
+    pub cost_unknown_pieces: usize,
     /// Percent passing on attempt 1; `None` when the offer has no first attempt.
     pub first_pass_rate: Option<f64>,
 }
@@ -53,6 +56,8 @@ pub fn answer(
         answer["offer"] = json!(s.offer);
         answer["landed_pieces"] = json!(s.landed_pieces);
         answer["cost_per_landed"] = json!(s.cost_per_landed_order);
+        answer["cost_incomplete"] = json!(s.cost_unknown_pieces > 0);
+        answer["cost_unknown_pieces"] = json!(s.cost_unknown_pieces);
         if let Some(rate) = s.first_pass_rate {
             answer["first_pass_rate"] = json!(rate);
         }
@@ -121,6 +126,7 @@ pub fn suggest(
             offer: row.offer.clone(),
             cost_per_landed_order: cost,
             landed_pieces: row.costed_landed_orders,
+            cost_unknown_pieces: row.landed_orders - row.costed_landed_orders,
             first_pass_rate: row.first_pass_rate,
         }))
 }

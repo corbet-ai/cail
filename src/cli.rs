@@ -388,8 +388,18 @@ fn run_suggest(args: SuggestArgs) -> ExitCode {
                     .first_pass_rate
                     .map_or_else(|| "-".to_string(), |v| format!("{v:.1}%"));
                 println!(
-                    "suggest kind={} tier={} offer={} cost_per_landed_order={:.4} landed={} first_pass_rate={}",
-                    s.kind, s.tier, s.offer, s.cost_per_landed_order, s.landed_pieces, rate
+                    "suggest kind={} tier={} offer={} cost_per_landed_order={:.4} landed={} first_pass_rate={}{}",
+                    s.kind,
+                    s.tier,
+                    s.offer,
+                    s.cost_per_landed_order,
+                    s.landed_pieces,
+                    rate,
+                    if s.cost_unknown_pieces > 0 {
+                        format!(" incomplete, unknown_cost={}", s.cost_unknown_pieces)
+                    } else {
+                        String::new()
+                    }
                 );
             }
             None => println!("no proven offer yet for kind {}", args.kind),

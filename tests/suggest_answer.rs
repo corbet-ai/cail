@@ -21,6 +21,15 @@ fn is_an_answer(value: &Value) -> bool {
 
 /// One landed piece per entry, all of offer `acc/m/a`, each with the cost it reported.
 fn suggest(costs: &[Option<f64>], extra: &[&str]) -> Value {
+    let mut args = vec!["--json"];
+    args.extend(extra);
+    let answer = serde_json::from_str(&printed(costs, &args)).unwrap();
+    assert!(is_an_answer(&answer), "{answer}");
+    answer
+}
+
+/// What `learn suggest --kind act` prints over those pieces.
+fn printed(costs: &[Option<f64>], extra: &[&str]) -> String {
     let dir = tempfile::tempdir().unwrap();
     let (mut runs, mut events) = (String::new(), String::new());
     for (piece, cost) in costs.iter().enumerate() {
@@ -47,15 +56,13 @@ fn suggest(costs: &[Option<f64>], extra: &[&str]) -> Value {
     std::fs::write(dir.path().join("events.jsonl"), events).unwrap();
     let output = Command::new(env!("CARGO_BIN_EXE_cail"))
         .current_dir(dir.path())
-        .args(["learn", "suggest", "--json", "--kind", "act"])
+        .args(["learn", "suggest", "--kind", "act"])
         .args(["--runs", "runs.jsonl", "--events", "events.jsonl"])
         .args(extra)
         .output()
         .unwrap();
     assert!(output.status.success(), "{output:?}");
-    let answer = serde_json::from_slice(&output.stdout).unwrap();
-    assert!(is_an_answer(&answer), "{answer}");
-    answer
+    String::from_utf8(output.stdout).unwrap()
 }
 
 #[test]
@@ -64,7 +71,7 @@ fn an_offer_comes_with_the_landed_pieces_it_rests_on() {
         suggest(&[Some(1.0), Some(2.0)], &["--min-landed", "2"]),
         json!({"version": 1, "answer": "offer", "kind": "act", "tier": "fast", "min_landed": 2,
             "offer": "acc/m/a", "landed_pieces": 2, "cost_per_landed": 1.5,
-            "first_pass_rate": 100.0})
+            "cost_incomplete": false, "cost_unknown_pieces": 0, "first_pass_rate": 100.0})
     );
 }
 
@@ -85,8 +92,22 @@ fn not_enough_known_is_an_answer_of_its_own() {
 fn a_landed_piece_of_unknown_cost_does_not_count_towards_enough() {
     let answer = suggest(&[Some(1.0), None], &["--min-landed", "2"]);
     assert_eq!(answer["answer"], "not_enough_known", "{answer}");
+    // It does not rank out of sight: the figure says what it misses.
     let answer = suggest(&[Some(1.0), None], &[]);
     assert_eq!(answer["landed_pieces"], 1, "{answer}");
+    assert_eq!(answer["cost_incomplete"], true, "{answer}");
+    assert_eq!(answer["cost_unknown_pieces"], 1, "{answer}");
+}
+
+#[test]
+fn the_printed_line_marks_an_incomplete_figure() {
+    let line = printed(&[Some(1.0), None], &[]);
+    assert!(
+        line.trim_end().ends_with(" incomplete, unknown_cost=1"),
+        "{line}"
+    );
+    let line = printed(&[Some(1.0)], &[]);
+    assert!(!line.contains("incomplete"), "{line}");
 }
 
 #[test]
