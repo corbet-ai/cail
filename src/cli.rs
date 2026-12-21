@@ -3,6 +3,9 @@ use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
 
+use crate::report::Row;
+use caiu::report::Summary;
+
 /// Learning: quality-gate feedback into cost per accepted result, and a lesson journal per kind and tier.
 #[derive(Debug, Parser)]
 #[command(name = "cail", version, about)]
@@ -29,21 +32,23 @@ pub enum LearnCommand {
     Report(ReportArgs),
     /// Suggest the cheapest proven offer for a kind (and optional tier)
     ///
-    /// An offer is proven once it has at least --min-landed landed orders and a
-    /// known cost per landed order. The cheapest such offer is named, with ties
-    /// going to fewer attempts, then to the lexicographically smallest offer.
-    /// With --json, no qualifying offer prints `null`; the human output prints
-    /// `no proven offer yet for kind <kind>`. Both exit 0.
+    /// An offer is proven once it has a cost per landed piece computed over at
+    /// least --min-landed landed pieces. The cheapest such offer is named, one
+    /// with a complete figure before any with an incomplete one; ties go to
+    /// fewer attempts, then to the lexicographically smallest offer. --json
+    /// prints a versioned answer, `offer` or `not_enough_known`; the human
+    /// output prints `no proven offer yet for kind <kind>`. Both exit 0.
     Suggest(SuggestArgs),
     /// Name a cheaper proven offer to retry a failed offer on
     ///
-    /// The failed offer's own best-known cost per landed order is the bar
+    /// The failed offer's own best-known cost per landed piece is the bar
     /// (under the same --kind/--tier filter); only a candidate strictly cheaper
     /// than that bar qualifies, and the failed offer itself is never returned.
     /// When the failed offer has no row, or its cost is unknown, any proven
     /// candidate qualifies. Ties go to fewer attempts, then to the
-    /// lexicographically smallest offer, as in `suggest`. With --json, nothing
-    /// qualifying prints `null`; the human output prints
+    /// lexicographically smallest offer, as in `suggest`. --json prints a
+    /// versioned answer, `offer`, `not_enough_known` or `none_cheaper`; with
+    /// nothing qualifying the human output prints
     /// `no cheaper proven offer for kind <kind> from <offer>`. Both exit 0.
     Escalate(EscalateArgs),
     /// Add a lesson to the journal
@@ -65,6 +70,9 @@ pub struct ReportArgs {
     /// Path to the events journal with verdicts and outcomes
     #[arg(long, default_value = "u/events.jsonl")]
     pub events: PathBuf,
+    /// Path to outcomes kept in a file of their own, read with the events journal
+    #[arg(long)]
+    pub outcomes: Option<PathBuf>,
     /// Path to the lesson journal (counted per row)
     #[arg(long, default_value = "lessons.jsonl")]
     pub lessons: PathBuf,
@@ -84,6 +92,9 @@ pub struct SuggestArgs {
     /// Path to the events journal with verdicts and outcomes
     #[arg(long, default_value = "u/events.jsonl")]
     pub events: PathBuf,
+    /// Path to outcomes kept in a file of their own, read with the events journal
+    #[arg(long)]
+    pub outcomes: Option<PathBuf>,
     /// Path to the lesson journal (validated)
     #[arg(long, default_value = "lessons.jsonl")]
     pub lessons: PathBuf,
@@ -112,6 +123,9 @@ pub struct EscalateArgs {
     /// Path to the events journal with verdicts and outcomes
     #[arg(long, default_value = "u/events.jsonl")]
     pub events: PathBuf,
+    /// Path to outcomes kept in a file of their own, read with the events journal
+    #[arg(long)]
+    pub outcomes: Option<PathBuf>,
     /// Path to the lesson journal (validated)
     #[arg(long, default_value = "lessons.jsonl")]
     pub lessons: PathBuf,
@@ -270,34 +284,60 @@ fn run_verify(args: VerifyArgs) -> ExitCode {
     }
 }
 
-fn join_lessons(
-    rows: &mut [crate::report::SummaryRow],
+/// caiu's figures for the journals, with standard error told what no row shows.
+fn figures(
+    runs: &std::path::Path,
+    results: &std::path::Path,
+    events: &std::path::Path,
+    outcomes: Option<&std::path::Path>,
+) -> Result<Summary, anyhow::Error> {
+    // Without its outcomes every landing reads as unconfirmed: a named file
+    // that is not there must not pass for one without any.
+    if let Some(named) = outcomes.filter(|path| !path.exists()) {
+        eprintln!("warning: {} is not there: read as empty", named.display());
+    }
+    let summary = crate::report::summarize(runs, results, events, outcomes)?;
+    for line in crate::report::left_out(&summary) {
+        eprintln!("note: {line}");
+    }
+    Ok(summary)
+}
+
+fn with_lessons(
+    rows: Vec<caiu::report::SummaryRow>,
     lessons_path: &std::path::Path,
-) -> Result<(), anyhow::Error> {
+) -> Result<Vec<Row>, anyhow::Error> {
     let lessons = crate::lessons::load(lessons_path)?;
     let counts = crate::lessons::counts(&lessons);
-    for row in rows.iter_mut() {
-        row.lessons = counts
-            .get(&(row.kind.clone(), row.tier.clone(), row.offer.clone()))
-            .copied()
-            .unwrap_or(0);
-    }
-    Ok(())
+    Ok(rows
+        .into_iter()
+        .map(|figures| {
+            let key = (
+                figures.kind.clone(),
+                figures.tier.clone(),
+                figures.offer.clone(),
+            );
+            let lessons = counts.get(&key).copied().unwrap_or(0);
+            Row { figures, lessons }
+        })
+        .collect())
 }
 
 fn run_report(args: ReportArgs) -> ExitCode {
-    let mut rows =
-        match crate::report::summarize_with_events(&args.runs, &args.results, &args.events) {
-            Ok(rows) => rows,
-            Err(err) => {
-                eprintln!("{err:#}");
-                return ExitCode::from(1);
-            }
-        };
-    if let Err(err) = join_lessons(&mut rows, &args.lessons) {
-        eprintln!("{err:#}");
-        return ExitCode::from(1);
-    }
+    let rows = figures(
+        &args.runs,
+        &args.results,
+        &args.events,
+        args.outcomes.as_deref(),
+    )
+    .and_then(|summary| with_lessons(summary.rows, &args.lessons));
+    let rows = match rows {
+        Ok(rows) => rows,
+        Err(err) => {
+            eprintln!("{err:#}");
+            return ExitCode::from(1);
+        }
+    };
     if args.json {
         match serde_json::to_string_pretty(&rows) {
             Ok(text) => println!("{text}"),
@@ -309,39 +349,46 @@ fn run_report(args: ReportArgs) -> ExitCode {
     } else {
         println!(
             "kind tier offer attempts passed first_pass_rate median_s \
-             cost_per_passed_gate landed cost_per_landed_order rounds lessons \
-             never_landed unbound_verdicts"
+             cost_per_passed_gate landed started open passed_unconfirmed \
+             cost_per_landed rounds lessons never_landed unbound_verdicts"
         );
         for row in &rows {
-            let rate = row
-                .first_pass_rate
-                .map_or_else(|| "-".to_string(), |v| format!("{v:.1}"));
-            let cost = row
-                .cost_per_passed_gate
-                .map_or_else(|| "-".to_string(), |v| format!("{v:.4}"));
-            let landed_cost = row
-                .cost_per_landed_order
-                .map_or_else(|| "-".to_string(), |v| format!("{v:.4}"));
-            println!(
-                "{} {} {} {} {} {} {:.1} {} {} {} {:.2} {} {} {}",
-                row.kind,
-                row.tier,
-                row.offer,
-                row.attempts,
-                row.total_passed,
-                rate,
-                row.median_seconds,
-                cost,
-                row.landed_orders,
-                landed_cost,
-                row.review_rounds_per_order,
-                row.lessons,
-                row.never_landed,
-                row.unbound_verdicts
-            );
+            println!("{}", table_line(row));
         }
     }
     ExitCode::SUCCESS
+}
+
+/// One row of the printed report. A figure that leaves pieces out says so.
+fn table_line(row: &Row) -> String {
+    let r = &row.figures;
+    let or_dash = |value: Option<f64>, places: usize| {
+        value.map_or_else(|| "-".to_string(), |v| format!("{v:.places$}"))
+    };
+    let mut landed_cost = or_dash(r.cost_per_landed_when_started_here, 4);
+    if r.cost_per_landed_when_started_here_incomplete {
+        landed_cost.push_str("(incomplete)");
+    }
+    format!(
+        "{} {} {} {} {} {} {:.1} {} {} {} {} {} {} {:.2} {} {} {}",
+        r.kind,
+        r.tier,
+        r.offer,
+        r.attempts,
+        r.total_passed,
+        or_dash(r.first_pass_rate, 1),
+        r.median_seconds,
+        or_dash(r.cost_per_passed_gate, 4),
+        r.landed_orders,
+        r.pieces_started_here,
+        r.open_pieces_started_here,
+        r.passed_unconfirmed_when_started_here,
+        landed_cost,
+        r.review_rounds_per_order,
+        row.lessons,
+        r.never_landed,
+        r.unbound_verdicts
+    )
 }
 
 fn run_suggest(args: SuggestArgs) -> ExitCode {
@@ -351,8 +398,13 @@ fn run_suggest(args: SuggestArgs) -> ExitCode {
         eprintln!("{err:#}");
         return ExitCode::from(1);
     }
-    let rows = match crate::report::summarize_with_events(&args.runs, &args.results, &args.events) {
-        Ok(rows) => rows,
+    let rows = match figures(
+        &args.runs,
+        &args.results,
+        &args.events,
+        args.outcomes.as_deref(),
+    ) {
+        Ok(summary) => summary.rows,
         Err(err) => {
             eprintln!("{err:#}");
             return ExitCode::from(1);
@@ -388,11 +440,11 @@ fn run_suggest(args: SuggestArgs) -> ExitCode {
                     .first_pass_rate
                     .map_or_else(|| "-".to_string(), |v| format!("{v:.1}%"));
                 println!(
-                    "suggest kind={} tier={} offer={} cost_per_landed_order={:.4} landed={} first_pass_rate={}{}",
+                    "suggest kind={} tier={} offer={} cost_per_landed={:.4} landed={} first_pass_rate={}{}",
                     s.kind,
                     s.tier,
                     s.offer,
-                    s.cost_per_landed_order,
+                    s.cost_per_landed,
                     s.landed_pieces,
                     rate,
                     incomplete_mark(s.cost_unknown_pieces)
@@ -420,8 +472,13 @@ fn run_escalate(args: EscalateArgs) -> ExitCode {
         eprintln!("{err:#}");
         return ExitCode::from(1);
     }
-    let rows = match crate::report::summarize_with_events(&args.runs, &args.results, &args.events) {
-        Ok(rows) => rows,
+    let rows = match figures(
+        &args.runs,
+        &args.results,
+        &args.events,
+        args.outcomes.as_deref(),
+    ) {
+        Ok(summary) => summary.rows,
         Err(err) => {
             eprintln!("{err:#}");
             return ExitCode::from(1);
@@ -464,12 +521,12 @@ fn run_escalate(args: EscalateArgs) -> ExitCode {
                     .first_pass_rate
                     .map_or_else(|| "-".to_string(), |v| format!("{v:.1}%"));
                 println!(
-                    "escalate kind={} tier={} from={} to={} cost_per_landed_order={:.4} landed={} first_pass_rate={}{}",
+                    "escalate kind={} tier={} from={} to={} cost_per_landed={:.4} landed={} first_pass_rate={}{}",
                     e.kind,
                     e.tier,
                     e.from,
                     e.offer,
-                    e.cost_per_landed_order,
+                    e.cost_per_landed,
                     e.landed_pieces,
                     rate,
                     incomplete_mark(e.cost_unknown_pieces)

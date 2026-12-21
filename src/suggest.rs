@@ -1,16 +1,15 @@
 //! Deterministic suggestion of the cheapest proven offer for a kind (and
-//! optional tier), from the landed-order columns of [`SummaryRow`].
+//! optional tier), from the landed-piece figures of [`SummaryRow`].
 //!
-//! An offer is proven only when it has a known cost per landed order and at
-//! least `min_landed` landed orders that figure is computed over. There is no randomness and no wall
+//! An offer is proven only when it has a cost per landed piece and at least
+//! `min_landed` landed pieces that figure is computed over. There is no randomness and no wall
 //! clock: the same rows always give the same suggestion.
 
 use std::cmp::Ordering;
 
 use anyhow::Result;
+use caiu::report::SummaryRow;
 use serde_json::{Value, json};
-
-use crate::report::SummaryRow;
 
 /// The cheapest proven offer for one kind (and tier).
 #[derive(Debug, Clone, PartialEq)]
@@ -18,7 +17,7 @@ pub struct Suggestion {
     pub kind: String,
     pub tier: String,
     pub offer: String,
-    pub cost_per_landed_order: f64,
+    pub cost_per_landed: f64,
     /// The landed pieces with a fully reported cost that the figure rests on.
     pub landed_pieces: usize,
     /// Pieces left out of the figure because their cost is unknown: above zero
@@ -55,7 +54,7 @@ pub fn answer(
         answer["answer"] = json!("offer");
         answer["offer"] = json!(s.offer);
         answer["landed_pieces"] = json!(s.landed_pieces);
-        answer["cost_per_landed"] = json!(s.cost_per_landed_order);
+        answer["cost_per_landed"] = json!(s.cost_per_landed);
         answer["cost_incomplete"] = json!(s.cost_unknown_pieces > 0);
         answer["cost_unknown_pieces"] = json!(s.cost_unknown_pieces);
         if let Some(rate) = s.first_pass_rate {
@@ -80,7 +79,7 @@ pub fn escalation_answer(
         kind: e.kind.clone(),
         tier: e.tier.clone(),
         offer: e.offer.clone(),
-        cost_per_landed_order: e.cost_per_landed_order,
+        cost_per_landed: e.cost_per_landed,
         landed_pieces: e.landed_pieces,
         cost_unknown_pieces: e.cost_unknown_pieces,
         first_pass_rate: e.first_pass_rate,
@@ -88,7 +87,7 @@ pub fn escalation_answer(
     let mut answer = answer(kind, tier, min_landed, found.as_ref());
     answer["from"] = json!(failed_offer);
     let proven = costed_rows(rows, kind, tier)
-        .any(|(r, _)| r.offer != failed_offer && r.costed_landed_orders >= min_landed);
+        .any(|(r, _)| r.offer != failed_offer && r.costed_landed_when_started_here >= min_landed);
     if found.is_none() && proven {
         answer["answer"] = json!("none_cheaper");
     }
@@ -104,7 +103,7 @@ pub struct Escalation {
     pub from: String,
     /// The suggested stronger destination offer.
     pub offer: String,
-    pub cost_per_landed_order: f64,
+    pub cost_per_landed: f64,
     /// As in [`Suggestion`].
     pub landed_pieces: usize,
     /// As in [`Suggestion`].
@@ -115,19 +114,18 @@ pub struct Escalation {
 
 /// The `suggest` ordering, shared by every choice: a complete cost figure before
 /// an incomplete one (a missing cost makes an offer look cheaper than it is), then
-/// lowest cost per landed order, then fewest attempts, then the lexicographically
+/// lowest cost per landed piece, then fewest attempts, then the lexicographically
 /// smallest offer.
 fn compare_candidates(a: &SummaryRow, a_cost: f64, b: &SummaryRow, b_cost: f64) -> Ordering {
-    let incomplete = |r: &SummaryRow| r.landed_orders > r.costed_landed_orders;
-    incomplete(a)
-        .cmp(&incomplete(b))
+    a.cost_per_landed_when_started_here_incomplete
+        .cmp(&b.cost_per_landed_when_started_here_incomplete)
         .then_with(|| a_cost.total_cmp(&b_cost))
         .then_with(|| a.attempts.cmp(&b.attempts))
         .then_with(|| a.offer.cmp(&b.offer))
 }
 
 /// The rows of `kind` (and `tier` when given) with a known cost per landed
-/// order, paired with that cost.
+/// piece, paired with that cost.
 fn costed_rows<'a>(
     rows: &'a [SummaryRow],
     kind: &'a str,
@@ -136,15 +134,15 @@ fn costed_rows<'a>(
     rows.iter()
         .filter(move |r| r.kind == kind)
         .filter(move |r| tier.is_none_or(|t| r.tier == t))
-        .filter_map(|r| r.cost_per_landed_order.map(|cost| (r, cost)))
+        .filter_map(|r| r.cost_per_landed_when_started_here.map(|cost| (r, cost)))
 }
 
 /// Pick the cheapest proven offer among `rows`.
 ///
 /// Rows are filtered to `kind` (and `tier` when given), then to those with
-/// `costed_landed_orders >= min_landed` and a known `cost_per_landed_order`. The
+/// `costed_landed_when_started_here >= min_landed` and a known `cost_per_landed`. The
 /// winner has a complete cost figure if any row has one, and among those the lowest
-/// `cost_per_landed_order`; ties go to the lowest `attempts`, then the
+/// `cost_per_landed`; ties go to the lowest `attempts`, then the
 /// lexicographically smallest `offer`. `Ok(None)` when
 /// nothing qualifies; callers print `not_enough_known` (`--json`, [`answer`]) or
 /// `no proven offer yet for kind …` (human). The `Result` leaves room for
@@ -156,15 +154,15 @@ pub fn suggest(
     min_landed: usize,
 ) -> Result<Option<Suggestion>> {
     Ok(costed_rows(rows, kind, tier)
-        .filter(|(r, _)| r.costed_landed_orders >= min_landed)
+        .filter(|(r, _)| r.costed_landed_when_started_here >= min_landed)
         .min_by(|(a, a_cost), (b, b_cost)| compare_candidates(a, *a_cost, b, *b_cost))
         .map(|(row, cost)| Suggestion {
             kind: row.kind.clone(),
             tier: row.tier.clone(),
             offer: row.offer.clone(),
-            cost_per_landed_order: cost,
-            landed_pieces: row.costed_landed_orders,
-            cost_unknown_pieces: row.landed_orders - row.costed_landed_orders,
+            cost_per_landed: cost,
+            landed_pieces: row.costed_landed_when_started_here,
+            cost_unknown_pieces: row.closed_pieces_cost_unknown_started_here,
             first_pass_rate: row.first_pass_rate,
         }))
 }
@@ -175,7 +173,7 @@ pub fn suggest(
 /// kind/tier filter (picked by the `suggest` ordering); its cost is `None`
 /// when no such row exists or its cost is unknown, and then any proven
 /// candidate qualifies. Candidates exclude the failed offer itself, need
-/// `costed_landed_orders >= min_landed` and a known cost, and must be strictly
+/// `costed_landed_when_started_here >= min_landed` and a known cost, and must be strictly
 /// cheaper than the bar when one exists. The winner uses the `suggest`
 /// ordering. `Ok(None)` when nothing qualifies.
 pub fn escalate(
@@ -191,7 +189,7 @@ pub fn escalate(
         .map(|(_, cost)| cost);
     Ok(costed_rows(rows, kind, tier)
         .filter(|(r, _)| r.offer != failed_offer)
-        .filter(|(r, _)| r.costed_landed_orders >= min_landed)
+        .filter(|(r, _)| r.costed_landed_when_started_here >= min_landed)
         .filter(|(_, cost)| bar.is_none_or(|bar| *cost < bar))
         .min_by(|(a, a_cost), (b, b_cost)| compare_candidates(a, *a_cost, b, *b_cost))
         .map(|(row, cost)| Escalation {
@@ -199,9 +197,9 @@ pub fn escalate(
             tier: row.tier.clone(),
             from: failed_offer.to_string(),
             offer: row.offer.clone(),
-            cost_per_landed_order: cost,
-            landed_pieces: row.costed_landed_orders,
-            cost_unknown_pieces: row.landed_orders - row.costed_landed_orders,
+            cost_per_landed: cost,
+            landed_pieces: row.costed_landed_when_started_here,
+            cost_unknown_pieces: row.closed_pieces_cost_unknown_started_here,
             first_pass_rate: row.first_pass_rate,
         }))
 }
@@ -215,31 +213,15 @@ mod tests {
             kind: kind.into(),
             tier: tier.into(),
             offer: offer.into(),
-            account: "acc".into(),
-            model: "m".into(),
             attempts,
-            total_passed: 0,
-            first_attempts: 1,
-            first_passes: 1,
             first_pass_rate: Some(100.0),
-            median_seconds: 1.0,
-            total_cost: None,
-            cost_known_attempts: 0,
-            cost_per_passed_gate: None,
-            landed_orders: 0,
-            cost_per_landed_order: None,
-            costed_landed_orders: 0,
-            review_rounds_per_order: 0.0,
-            never_landed: 0,
-            unbound_verdicts: 0,
-            lessons: 0,
+            ..SummaryRow::default()
         }
     }
 
-    fn landed(mut r: SummaryRow, landed_orders: usize, cost: f64) -> SummaryRow {
-        r.landed_orders = landed_orders;
-        r.costed_landed_orders = landed_orders;
-        r.cost_per_landed_order = Some(cost);
+    fn landed(mut r: SummaryRow, pieces: usize, cost: f64) -> SummaryRow {
+        r.costed_landed_when_started_here = pieces;
+        r.cost_per_landed_when_started_here = Some(cost);
         r
     }
 
@@ -254,15 +236,16 @@ mod tests {
             .unwrap()
             .expect("a suggestion");
         assert_eq!(s.offer, "b", "{s:?}");
-        assert_eq!(s.cost_per_landed_order, 1.5, "{s:?}");
+        assert_eq!(s.cost_per_landed, 1.5, "{s:?}");
         assert_eq!(s.landed_pieces, 3, "{s:?}");
     }
 
     #[test]
     fn a_complete_figure_ranks_before_a_cheaper_incomplete_one() {
-        // One landed piece of `cheap` has no cost, so its figure looks lower than it is.
+        // One closed piece of `cheap` has no cost, so its figure looks lower than it is.
         let mut cheap = landed(row("act", "fast", "cheap", 1), 2, 1.0);
-        cheap.landed_orders = 3;
+        cheap.cost_per_landed_when_started_here_incomplete = true;
+        cheap.closed_pieces_cost_unknown_started_here = 1;
         let rows = vec![
             cheap,
             landed(row("act", "fast", "dear", 1), 2, 5.0),
@@ -280,13 +263,11 @@ mod tests {
     #[test]
     fn ties_break_by_attempts_then_offer_name() {
         let mut fewer = row("act", "fast", "z", 2);
-        fewer.cost_per_landed_order = Some(1.0);
-        fewer.landed_orders = 1;
-        fewer.costed_landed_orders = 1;
+        fewer.cost_per_landed_when_started_here = Some(1.0);
+        fewer.costed_landed_when_started_here = 1;
         let mut more = row("act", "fast", "a", 5);
-        more.cost_per_landed_order = Some(1.0);
-        more.landed_orders = 1;
-        more.costed_landed_orders = 1;
+        more.cost_per_landed_when_started_here = Some(1.0);
+        more.costed_landed_when_started_here = 1;
         // Equal cost: the larger attempt count loses even with a smaller name.
         let s = suggest(&[more.clone(), fewer.clone()], "act", None, 1)
             .unwrap()
@@ -295,9 +276,8 @@ mod tests {
 
         // Equal cost and attempts: the lexicographically smallest offer wins.
         let mut alpha = row("act", "fast", "alpha", 2);
-        alpha.cost_per_landed_order = Some(1.0);
-        alpha.landed_orders = 1;
-        alpha.costed_landed_orders = 1;
+        alpha.cost_per_landed_when_started_here = Some(1.0);
+        alpha.costed_landed_when_started_here = 1;
         let s = suggest(&[fewer, alpha], "act", None, 1)
             .unwrap()
             .expect("a suggestion");
@@ -367,7 +347,7 @@ mod tests {
             .expect("an escalation");
         assert_eq!(e.from, "failed", "{e:?}");
         assert_eq!(e.offer, "b", "{e:?}");
-        assert_eq!(e.cost_per_landed_order, 1.5, "{e:?}");
+        assert_eq!(e.cost_per_landed, 1.5, "{e:?}");
         assert_eq!(e.landed_pieces, 3, "{e:?}");
 
         // The failed offer is never returned, even when it is the cheapest row.
@@ -450,17 +430,14 @@ mod tests {
     #[test]
     fn escalate_tie_break_matches_suggest() {
         let mut more = row("act", "fast", "a", 5);
-        more.cost_per_landed_order = Some(1.0);
-        more.landed_orders = 1;
-        more.costed_landed_orders = 1;
+        more.cost_per_landed_when_started_here = Some(1.0);
+        more.costed_landed_when_started_here = 1;
         let mut fewer = row("act", "fast", "z", 2);
-        fewer.cost_per_landed_order = Some(1.0);
-        fewer.landed_orders = 1;
-        fewer.costed_landed_orders = 1;
+        fewer.cost_per_landed_when_started_here = Some(1.0);
+        fewer.costed_landed_when_started_here = 1;
         let mut alpha = row("act", "fast", "alpha", 2);
-        alpha.cost_per_landed_order = Some(1.0);
-        alpha.landed_orders = 1;
-        alpha.costed_landed_orders = 1;
+        alpha.cost_per_landed_when_started_here = Some(1.0);
+        alpha.costed_landed_when_started_here = 1;
         let failed = landed(row("act", "fast", "failed", 1), 1, 5.0);
         let rows = vec![more, fewer, alpha, failed];
         let s = suggest(&rows, "act", None, 1)

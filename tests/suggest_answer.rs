@@ -92,6 +92,9 @@ fn not_enough_known_is_an_answer_of_its_own() {
 fn a_landed_piece_of_unknown_cost_does_not_count_towards_enough() {
     let answer = suggest(&[Some(1.0), None], &["--min-landed", "2"]);
     assert_eq!(answer["answer"], "not_enough_known", "{answer}");
+    // Mostly unknown costs give no figure at all.
+    let answer = suggest(&[Some(1.0), None, None], &[]);
+    assert_eq!(answer["answer"], "not_enough_known", "{answer}");
     // It does not rank out of sight: the figure says what it misses.
     let answer = suggest(&[Some(1.0), None], &[]);
     assert_eq!(answer["landed_pieces"], 1, "{answer}");

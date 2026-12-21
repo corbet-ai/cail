@@ -24,16 +24,18 @@ fn fixture(dir: &Path) -> (PathBuf, PathBuf, PathBuf) {
     std::fs::write(
         &runs,
         concat!(
-            "{\"kind\":\"act\",\"tier\":\"fast\",\"account\":\"acc\",\"offer\":\"acc/m1/a1\",\"order_id\":\"o-1\",\"model\":\"m1\",\"attempt\":1,\"pass\":true,\"seconds\":3.0,\"cost\":2.0,\"winner\":true}\n",
-            "{\"kind\":\"act\",\"tier\":\"fast\",\"account\":\"acc\",\"offer\":\"acc/m2/a2\",\"order_id\":\"o-2\",\"model\":\"m2\",\"attempt\":1,\"pass\":true,\"seconds\":4.0,\"cost\":1.0,\"winner\":true}\n",
+            "{\"kind\":\"act\",\"tier\":\"fast\",\"account\":\"acc\",\"offer\":\"acc/m1/a1\",\"order_id\":\"o-1\",\"slice_id\":\"s-1\",\"request_id\":\"req-o-1\",\"model\":\"m1\",\"attempt\":1,\"pass\":true,\"seconds\":3.0,\"cost\":2.0,\"winner\":true}\n",
+            "{\"kind\":\"act\",\"tier\":\"fast\",\"account\":\"acc\",\"offer\":\"acc/m2/a2\",\"order_id\":\"o-2\",\"slice_id\":\"s-2\",\"request_id\":\"req-o-2\",\"model\":\"m2\",\"attempt\":1,\"pass\":true,\"seconds\":4.0,\"cost\":1.0,\"winner\":true}\n",
         ),
     )
     .unwrap();
     std::fs::write(
         &events,
         concat!(
-            "{\"order_id\":\"o-1\",\"verdict\":\"LAND\",\"by\":\"r1\",\"ts\":10,\"base\":\"1111111111111111111111111111111111111111\",\"tip\":\"2222222222222222222222222222222222222222\",\"maker\":\"m\",\"session_id\":\"s\",\"request_id\":\"req-o-1\"}\n",
-            "{\"order_id\":\"o-2\",\"verdict\":\"LAND\",\"by\":\"r1\",\"ts\":20,\"base\":\"1111111111111111111111111111111111111111\",\"tip\":\"2222222222222222222222222222222222222222\",\"maker\":\"m\",\"session_id\":\"s\",\"request_id\":\"req-o-2\"}\n",
+            "{\"order_id\":\"o-1\",\"slice_id\":\"s-1\",\"verdict\":\"LAND\",\"by\":\"r1\",\"ts\":10,\"base\":\"1111111111111111111111111111111111111111\",\"tip\":\"2222222222222222222222222222222222222222\",\"maker\":\"m\",\"session_id\":\"s\",\"request_id\":\"req-o-1\"}\n",
+            "{\"version\":1,\"event\":\"outcome\",\"order_id\":\"o-1\",\"slice_id\":\"s-1\",\"request_id\":\"req-o-1\",\"landed_commit\":\"3333333333333333333333333333333333333333\",\"ts\":10}\n",
+            "{\"order_id\":\"o-2\",\"slice_id\":\"s-2\",\"verdict\":\"LAND\",\"by\":\"r1\",\"ts\":20,\"base\":\"1111111111111111111111111111111111111111\",\"tip\":\"2222222222222222222222222222222222222222\",\"maker\":\"m\",\"session_id\":\"s\",\"request_id\":\"req-o-2\"}\n",
+            "{\"version\":1,\"event\":\"outcome\",\"order_id\":\"o-2\",\"slice_id\":\"s-2\",\"request_id\":\"req-o-2\",\"landed_commit\":\"3333333333333333333333333333333333333333\",\"ts\":20}\n",
         ),
     )
     .unwrap();
@@ -227,11 +229,11 @@ fn report_counts_lessons_and_suggest_is_unchanged() {
     // Slice-03 fields are unchanged.
     assert_eq!(a["attempts"], 1, "{a}");
     assert_eq!(a["landed_orders"], 1, "{a}");
-    assert_eq!(a["cost_per_landed_order"], 2.0, "{a}");
+    assert_eq!(a["cost_per_landed_when_started_here"], 2.0, "{a}");
     assert_eq!(a["review_rounds_per_order"], 1.0, "{a}");
     let b = by_offer["acc/m2/a2"];
     assert_eq!(b["lessons"], 1, "{b}");
-    assert_eq!(b["cost_per_landed_order"], 1.0, "{b}");
+    assert_eq!(b["cost_per_landed_when_started_here"], 1.0, "{b}");
 
     // Human report carries the lessons column.
     let (ok, out, err) = run(&[

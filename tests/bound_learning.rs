@@ -1,229 +1,206 @@
-//! What learning believes: verdicts bound to a commit, and the factory's word that an attempt
-//! never landed.
+//! What learning believes. The figures are caiu's: a landing needs the factory's outcome, only
+//! bound verdicts count, pieces are slices, and what no row shows is said.
 
-use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::path::Path;
+use std::process::{Command, Output};
 
 use caie::{OutcomeEvent, VerdictEvent, append_verdict, record_outcome};
-use cail::report::{SummaryRow, summarize_with_events};
-use cail::suggest::suggest;
+use serde_json::{Value, json};
+use tempfile::TempDir;
 
 const BASE: &str = "1111111111111111111111111111111111111111";
 const TIP: &str = "2222222222222222222222222222222222222222";
 const LANDED: &str = "3333333333333333333333333333333333333333";
 
-/// One passing, winning attempt of `order` by offer `acc/<model>/a`.
-fn run(order: &str, model: &str, cost: f64) -> String {
-    format!(
-        "{{\"kind\":\"act\",\"tier\":\"fast\",\"account\":\"acc\",\"offer\":\"acc/{model}/a\",\"order_id\":\"{order}\",\"model\":\"{model}\",\"attempt\":1,\"pass\":true,\"seconds\":1.0,\"cost\":{cost},\"winner\":true}}\n"
-    )
+/// One passing, winning attempt at the slice by offer `acc/m/a`; its request is `<slice>-r`.
+fn run(slice: &str, cost: Option<f64>) -> String {
+    let line = json!({"kind": "act", "tier": "fast", "offer": "acc/m/a", "model": "m",
+        "order_id": "o-1", "slice_id": slice, "request_id": format!("{slice}-r"),
+        "attempt": 1, "pass": true, "seconds": 1.0, "cost": cost, "winner": true});
+    format!("{line}\n")
 }
 
-fn journals(dir: &Path, runs: &[String]) -> (PathBuf, PathBuf, PathBuf) {
-    let path = dir.join("runs.jsonl");
-    std::fs::write(&path, runs.concat()).unwrap();
-    (path, dir.join("no-results.jsonl"), dir.join("events.jsonl"))
+fn journals(runs: &[String]) -> TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("runs.jsonl"), runs.concat()).unwrap();
+    dir
 }
 
-/// A `LAND` as a reviewer writes it: with `reviewed` (request, tip) on all five fields of a
-/// bound verdict, without it on none.
-fn verdict(events: &Path, order: &str, reviewed: Option<(&str, &str)>, ts: u64) {
-    let mut event = VerdictEvent::new("LAND", "reviewer", ts).unwrap();
-    event.order_id = Some(order.into());
-    event.slice_id = Some(format!("{order}-s1"));
-    event.request_id = Some(format!("{order}-ids-only-{ts}"));
-    if let Some((request, tip)) = reviewed {
+/// A `LAND` on the slice, on all five fields of a bound verdict or on none.
+fn verdict(dir: &Path, slice: &str, bound: bool) {
+    let mut event = VerdictEvent::new("LAND", "reviewer", 1).unwrap();
+    event.order_id = Some("o-1".into());
+    event.slice_id = Some(slice.into());
+    event.request_id = Some(format!("{slice}-r"));
+    if bound {
         event.base = Some(BASE.into());
-        event.tip = Some(tip.into());
+        event.tip = Some(TIP.into());
         event.maker = Some("maker".into());
         event.session_id = Some("session".into());
-        event.request_id = Some(request.into());
     }
-    append_verdict(events, &event).unwrap();
+    append_verdict(&dir.join("events.jsonl"), &event).unwrap();
 }
 
-/// The factory's report on `request` of `order`, reviewed `LAND` at `tip`.
-fn outcome(events: &Path, order: &str, request: &str, tip: &str, landed: bool) {
+/// The factory's report on the slice, written to `file`; `more` adds fields.
+fn outcome(dir: &Path, file: &str, slice: &str, landed: bool, more: Value) {
+    let mut report = json!({"version": 1, "order_id": "o-1", "slice_id": slice,
+        "request_id": format!("{slice}-r")});
     let end = if landed {
-        format!("\"landed_commit\":\"{LANDED}\"")
+        json!({"landed_commit": LANDED})
     } else {
-        "\"not_landed_reason\":\"the check was red\"".to_owned()
+        json!({"not_landed_reason": "the check was red"})
     };
-    let report = format!(
-        "{{\"version\":1,\"order_id\":\"{order}\",\"slice_id\":\"{order}-s1\",\"request_id\":\"{request}\",\"review\":{{\"verdict\":\"LAND\",\"base\":\"{BASE}\",\"tip\":\"{tip}\"}},{end}}}"
-    );
-    record_outcome(events, &OutcomeEvent::from_report(&report).unwrap(), 100).unwrap();
+    let fields = report.as_object_mut().unwrap();
+    fields.extend(end.as_object().unwrap().clone());
+    fields.extend(more.as_object().unwrap().clone());
+    let report = OutcomeEvent::from_report(&report.to_string()).unwrap();
+    record_outcome(&dir.join(file), &report, 100).unwrap();
 }
 
-fn row<'a>(rows: &'a [SummaryRow], model: &str) -> &'a SummaryRow {
-    let offer = format!("acc/{model}/a");
-    rows.iter().find(|row| row.offer == offer).unwrap()
+fn learn(dir: &Path, what: &str, extra: &[&str]) -> Output {
+    let output = Command::new(env!("CARGO_BIN_EXE_cail"))
+        .current_dir(dir)
+        .args([
+            "learn",
+            what,
+            "--runs",
+            "runs.jsonl",
+            "--events",
+            "events.jsonl",
+        ])
+        .args(extra)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    output
+}
+
+/// The only row of `learn report --json`.
+fn row(dir: &Path) -> Value {
+    let rows: Value = serde_json::from_slice(&learn(dir, "report", &["--json"]).stdout).unwrap();
+    assert_eq!(rows.as_array().unwrap().len(), 1, "{rows}");
+    rows[0].clone()
+}
+
+fn suggest(dir: &Path, extra: &[&str]) -> Value {
+    let mut args = vec!["--json", "--kind", "act"];
+    args.extend(extra);
+    serde_json::from_slice(&learn(dir, "suggest", &args).stdout).unwrap()
 }
 
 #[test]
-fn only_bound_verdicts_count_and_unbound_ones_are_shown_apart() {
-    let dir = tempfile::tempdir().unwrap();
-    let runs = [run("o-1", "bound", 5.0), run("o-2", "unbound", 1.0)];
-    let (runs, results, events) = journals(dir.path(), &runs);
-    verdict(&events, "o-1", Some(("r-1", TIP)), 1);
-    verdict(&events, "o-2", None, 2);
-
-    let rows = summarize_with_events(&runs, &results, &events).unwrap();
-    let bound = row(&rows, "bound");
-    assert_eq!((bound.landed_orders, bound.unbound_verdicts), (1, 0));
-    let unbound = row(&rows, "unbound");
-    assert_eq!((unbound.landed_orders, unbound.unbound_verdicts), (0, 1));
-    assert_eq!(unbound.review_rounds_per_order, 0.0);
-    assert_eq!(unbound.cost_per_landed_order, None);
-    // The cheaper offer has nothing but unbound praise.
-    let choice = suggest(&rows, "act", None, 1).unwrap().unwrap();
-    assert_eq!(choice.offer, "acc/bound/a");
+fn a_land_verdict_alone_is_no_landing() {
+    let dir = journals(&[run("s-1", Some(2.0))]);
+    verdict(dir.path(), "s-1", true);
+    let row = row(dir.path());
+    assert_eq!(row["landed_orders"], 0, "{row}");
+    assert_eq!(row["passed_unconfirmed_when_started_here"], 1, "{row}");
+    assert_eq!(suggest(dir.path(), &[])["answer"], "not_enough_known");
 }
 
 #[test]
-fn an_old_verdict_with_base_and_tip_only_teaches_nothing() {
-    let dir = tempfile::tempdir().unwrap();
-    let (runs, results, events) = journals(dir.path(), &[run("o-1", "m", 1.0)]);
+fn the_factorys_outcome_makes_the_landing() {
+    let dir = journals(&[run("s-1", Some(2.0))]);
+    verdict(dir.path(), "s-1", true);
+    outcome(dir.path(), "events.jsonl", "s-1", true, json!({}));
+    assert_eq!(row(dir.path())["landed_orders"], 1);
+    let answer = suggest(dir.path(), &[]);
+    assert_eq!(answer["offer"], "acc/m/a", "{answer}");
+    assert_eq!(answer["landed_pieces"], 1, "{answer}");
+    assert_eq!(answer["cost_per_landed"], 2.0, "{answer}");
+}
+
+#[test]
+fn unbound_verdicts_are_shown_apart() {
+    let dir = journals(&[run("s-1", Some(1.0))]);
+    verdict(dir.path(), "s-1", false);
+    let row = row(dir.path());
+    assert_eq!(row["unbound_verdicts"], 1, "{row}");
+    assert_eq!(row["review_rounds_per_order"], 0.0, "{row}");
+    assert_eq!(row["passed_unconfirmed_when_started_here"], 0, "{row}");
+}
+
+#[test]
+fn an_attempt_that_did_not_land_counts_once() {
+    let dir = journals(&[run("s-1", Some(1.0))]);
+    outcome(dir.path(), "events.jsonl", "s-1", false, json!({}));
+    // The factory gives the slice up and sends the report again.
+    let closed = json!({"slice_closed": true});
+    outcome(dir.path(), "events.jsonl", "s-1", false, closed);
+    assert_eq!(row(dir.path())["never_landed"], 1);
+}
+
+#[test]
+fn outcomes_in_a_file_of_their_own_are_read() {
+    let dir = journals(&[run("s-1", Some(1.0))]);
+    verdict(dir.path(), "s-1", true);
+    outcome(dir.path(), "outcomes.jsonl", "s-1", true, json!({}));
+    assert_eq!(suggest(dir.path(), &[])["answer"], "not_enough_known");
+    let answer = suggest(dir.path(), &["--outcomes", "outcomes.jsonl"]);
+    assert_eq!(answer["answer"], "offer", "{answer}");
+
+    let output = learn(dir.path(), "report", &["--outcomes", "nowhere.jsonl"]);
+    let said = String::from_utf8(output.stderr).unwrap();
+    assert!(said.contains("nowhere.jsonl is not there"), "{said}");
+}
+
+#[test]
+fn rounds_and_landings_are_counted_per_slice() {
+    let dir = journals(&[run("s-1", Some(1.0)), run("s-2", Some(3.0))]);
+    for slice in ["s-1", "s-2"] {
+        verdict(dir.path(), slice, true);
+        outcome(dir.path(), "events.jsonl", slice, true, json!({}));
+    }
+    let row = row(dir.path());
+    assert_eq!(row["pieces_started_here"], 2, "{row}");
+    assert_eq!(row["landed_orders"], 2, "{row}");
+    assert_eq!(row["review_rounds_per_order"], 1.0, "{row}");
+    assert_eq!(row["cost_per_landed_when_started_here"], 2.0, "{row}");
+}
+
+#[test]
+fn what_no_row_shows_is_said() {
+    let old_run = "{\"kind\":\"act\",\"tier\":\"fast\",\"offer\":\"acc/m/a\",\"model\":\"m\",\
+                   \"order_id\":\"o-0\",\"attempt\":1,\"pass\":true,\"seconds\":1.0}\n";
+    let dir = journals(&[run("s-1", Some(1.0)), old_run.to_owned()]);
+    let old = "{\"order_id\":\"o-0\",\"verdict\":\"FIX\",\"ts\":1}";
     std::fs::write(
-        &events,
-        format!(
-            "{{\"order_id\":\"o-1\",\"verdict\":\"LAND\",\"ts\":1,\"base\":\"{BASE}\",\"tip\":\"{TIP}\",\"request_id\":\"r-1\"}}\n"
-        ),
+        dir.path().join("events.jsonl"),
+        format!("{{broken\n{old}\n"),
     )
     .unwrap();
 
-    let rows = summarize_with_events(&runs, &results, &events).unwrap();
-    assert_eq!((rows[0].landed_orders, rows[0].unbound_verdicts), (0, 1));
+    let said = String::from_utf8(learn(dir.path(), "report", &[]).stderr).unwrap();
+    for line in [
+        "events.jsonl line 1:",
+        "run lines of the old form: 1",
+        "event lines of the old form (an old outcome proves no landing): 1",
+        "pieces counted by order id, their runs carry no slice id: 1",
+    ] {
+        assert!(said.contains(line), "{line} not in {said}");
+    }
 }
 
 #[test]
-fn an_attempt_that_never_landed_is_not_landed_despite_land() {
-    let dir = tempfile::tempdir().unwrap();
-    let (runs, results, events) = journals(dir.path(), &[run("o-1", "m", 1.0)]);
-    verdict(&events, "o-1", Some(("r-1", TIP)), 1);
-    outcome(&events, "o-1", "r-1", TIP, false);
+fn the_printed_report_marks_an_incomplete_figure_and_shows_both_counts() {
+    let runs = [
+        run("s-1", Some(1.0)),
+        run("s-2", None),
+        run("s-3", Some(1.0)),
+    ];
+    let dir = journals(&runs);
+    for slice in ["s-1", "s-2"] {
+        outcome(dir.path(), "events.jsonl", slice, true, json!({}));
+    }
+    verdict(dir.path(), "s-3", false);
+    outcome(dir.path(), "events.jsonl", "s-3", false, json!({}));
 
-    let rows = summarize_with_events(&runs, &results, &events).unwrap();
-    assert_eq!((rows[0].landed_orders, rows[0].never_landed), (0, 1));
-    assert_eq!(rows[0].cost_per_landed_order, None);
-    assert!(suggest(&rows, "act", None, 1).unwrap().is_none());
-}
-
-#[test]
-fn a_later_attempt_that_lands_still_lands_the_order() {
-    let dir = tempfile::tempdir().unwrap();
-    let (runs, results, events) = journals(dir.path(), &[run("o-1", "m", 1.0)]);
-    let second = "4444444444444444444444444444444444444444";
-    verdict(&events, "o-1", Some(("r-1", TIP)), 1);
-    outcome(&events, "o-1", "r-1", TIP, false);
-    verdict(&events, "o-1", Some(("r-2", second)), 2);
-    outcome(&events, "o-1", "r-2", second, true);
-
-    let rows = summarize_with_events(&runs, &results, &events).unwrap();
-    assert_eq!((rows[0].landed_orders, rows[0].never_landed), (1, 1));
-}
-
-#[test]
-fn an_attempt_that_never_landed_counts_without_any_verdict_line() {
-    let dir = tempfile::tempdir().unwrap();
-    let (runs, results, events) = journals(dir.path(), &[run("o-1", "m", 1.0)]);
-    outcome(&events, "o-1", "r-1", TIP, false);
-
-    let rows = summarize_with_events(&runs, &results, &events).unwrap();
-    assert_eq!((rows[0].landed_orders, rows[0].never_landed), (0, 1));
-}
-
-#[test]
-fn outcomes_of_other_attempts_do_not_undo_a_landing() {
-    let dir = tempfile::tempdir().unwrap();
-    let (runs, results, events) = journals(dir.path(), &[run("o-1", "m", 1.0)]);
-    verdict(&events, "o-1", Some(("r-1", TIP)), 1);
-    outcome(&events, "o-1", "r-1", TIP, true);
-    // Another attempt at the same order, and one at another order.
-    outcome(&events, "o-1", "r-2", TIP, false);
-    outcome(&events, "o-9", "r-9", TIP, false);
-
-    let rows = summarize_with_events(&runs, &results, &events).unwrap();
-    assert_eq!((rows[0].landed_orders, rows[0].never_landed), (1, 1));
-}
-
-#[test]
-fn a_request_reported_twice_counts_once() {
-    let dir = tempfile::tempdir().unwrap();
-    let (runs, results, events) = journals(dir.path(), &[run("o-1", "m", 1.0)]);
-    outcome(&events, "o-1", "r-1", TIP, false);
-    // The factory gives the slice up and sends the report again.
-    let closed = r#"{"version":1,"order_id":"o-1","slice_id":"o-1-s1","request_id":"r-1","not_landed_reason":"gave up","slice_closed":true}"#;
-    record_outcome(&events, &OutcomeEvent::from_report(closed).unwrap(), 101).unwrap();
-
-    let rows = summarize_with_events(&runs, &results, &events).unwrap();
-    assert_eq!(rows[0].never_landed, 1);
-}
-
-#[test]
-fn a_landing_recorded_after_a_report_that_did_not_land_counts() {
-    let dir = tempfile::tempdir().unwrap();
-    let (runs, results, events) = journals(dir.path(), &[run("o-1", "m", 1.0)]);
-    verdict(&events, "o-1", Some(("r-1", TIP)), 1);
-    outcome(&events, "o-1", "r-1", TIP, false);
-    outcome(&events, "o-1", "r-1", TIP, true);
-
-    let rows = summarize_with_events(&runs, &results, &events).unwrap();
-    assert_eq!((rows[0].landed_orders, rows[0].never_landed), (1, 0));
-}
-
-#[test]
-fn a_broken_line_is_named_and_the_report_still_comes() {
-    let dir = tempfile::tempdir().unwrap();
-    let (runs, results, events) = journals(dir.path(), &[run("o-1", "m", 1.0)]);
-    let old = "{\"order_id\":\"o-0\",\"verdict\":\"FIX\",\"ts\":1}";
-    std::fs::write(&events, format!("{{broken\n{old}\n")).unwrap();
-    verdict(&events, "o-1", Some(("r-1", TIP)), 1);
-
-    let output = Command::new(env!("CARGO_BIN_EXE_cail"))
-        .args(["learn", "report", "--json", "--runs"])
-        .arg(&runs)
-        .arg("--results")
-        .arg(&results)
-        .arg("--events")
-        .arg(&events)
-        .arg("--lessons")
-        .arg(dir.path().join("lessons.jsonl"))
-        .output()
-        .unwrap();
-    assert!(output.status.success(), "{output:?}");
-    let said = String::from_utf8(output.stderr).unwrap();
-    assert!(said.contains("events.jsonl line 1:"), "{said}");
-    assert!(said.contains("lines of the old form: 1"), "{said}");
-    let rows: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
-    assert_eq!(rows[0]["landed_orders"], 1);
-}
-
-#[test]
-fn the_report_prints_both_counts() {
-    let dir = tempfile::tempdir().unwrap();
-    let (runs, results, events) = journals(dir.path(), &[run("o-1", "m", 1.0)]);
-    verdict(&events, "o-1", Some(("r-1", TIP)), 1);
-    verdict(&events, "o-1", None, 2);
-    outcome(&events, "o-1", "r-1", TIP, false);
-
-    let output = Command::new(env!("CARGO_BIN_EXE_cail"))
-        .args(["learn", "report", "--runs"])
-        .arg(&runs)
-        .arg("--results")
-        .arg(&results)
-        .arg("--events")
-        .arg(&events)
-        .arg("--lessons")
-        .arg(dir.path().join("lessons.jsonl"))
-        .output()
-        .unwrap();
-    assert!(output.status.success(), "{output:?}");
-    let text = String::from_utf8(output.stdout).unwrap();
+    let text = String::from_utf8(learn(dir.path(), "report", &[]).stdout).unwrap();
     let (header, line) = text.trim_end().split_once('\n').unwrap();
     assert!(
-        header.ends_with("lessons never_landed unbound_verdicts"),
+        header.ends_with("cost_per_landed rounds lessons never_landed unbound_verdicts"),
         "{header}"
     );
+    assert!(line.contains(" 1.0000(incomplete) "), "{line}");
     assert!(line.ends_with(" 0 1 1"), "{line}");
 }
