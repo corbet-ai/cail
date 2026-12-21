@@ -162,7 +162,7 @@ fn escalate_nothing_cheaper_says_so_and_exits_zero() {
 }
 
 #[test]
-fn escalate_without_journals_knows_too_little_and_malformed_lessons_fails() {
+fn escalate_without_journals_knows_too_little_also_beside_a_broken_lesson() {
     let dir = tempfile::tempdir().unwrap();
     let lessons = dir.path().join("lessons.jsonl");
     let args = escalate_args(
@@ -185,7 +185,8 @@ fn escalate_without_journals_knows_too_little_and_malformed_lessons_fails() {
     );
 
     std::fs::write(&lessons, "{bad json\n").unwrap();
-    let (ok, _out, err) = run_owned(&args);
-    assert!(!ok, "malformed lessons must fail escalate");
-    assert!(err.contains("malformed JSON line"), "{err}");
+    let (ok, again, err) = run_owned(&args);
+    assert!(ok, "a broken lesson line must not fail escalate: {err}");
+    assert_eq!(again, out);
+    assert!(err.contains("line 1 is not read"), "{err}");
 }

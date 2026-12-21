@@ -4,13 +4,19 @@
 //! journal path resolves to, and is synced to disk (`sync_all`) before the
 //! lock is released, so writers never interleave a line. The journal stays a
 //! readable JSON-lines file any tool can inspect.
+//!
+//! A line that cannot be read never stops the others: [`read`] returns it with
+//! its number beside the lessons. An unterminated last line is settled by the
+//! next append: a torn write is moved to `<journal>.torn`, a whole value gets
+//! its newline.
 
 use std::collections::BTreeMap;
-use std::fs::OpenOptions;
-use std::io::Write;
-use std::path::Path;
+use std::fs::{File, OpenOptions};
+use std::io::{ErrorKind, Read, Write};
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
+use serde::de::IgnoredAny;
 use serde::{Deserialize, Serialize};
 
 /// Maximum lesson text length in characters.
@@ -19,8 +25,8 @@ pub const MAX_LESSON_CHARS: usize = 2000;
 /// One lesson in the journal: `{"kind": "...", "tier": "...",
 /// "offer": "account/model/access", "lesson": "...", "by": "...",
 /// "order_id": "...", "ts": 0}`, with `tier` and `order_id` omitted when
-/// empty. Unknown fields are rejected on read so a typoed writer fails
-/// loudly instead of silently dropping data.
+/// empty. A line with an unknown field is refused on read, so a typoed writer
+/// is noticed instead of silently dropping data.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Lesson {
@@ -92,6 +98,11 @@ pub fn validate(lesson: &Lesson) -> Result<()> {
 
 /// Append one validated lesson line to `path` under the journal lock,
 /// creating parent directories and syncing the file before returning.
+///
+/// An unterminated last line is settled first, so the new lesson never joins
+/// it: a torn write is moved to `<journal>.torn`, a whole value is completed
+/// with its newline. An append that fails leaves the journal as long as it
+/// was.
 pub fn append(path: &Path, lesson: &Lesson) -> Result<()> {
     validate(lesson)?;
     if let Some(parent) = path.parent()
@@ -100,61 +111,145 @@ pub fn append(path: &Path, lesson: &Lesson) -> Result<()> {
         std::fs::create_dir_all(parent)
             .with_context(|| format!("cannot create directory {}", parent.display()))?;
     }
-    let mut line = serde_json::to_string(lesson)?;
-    line.push('\n');
     let mut file = OpenOptions::new()
         .create(true)
+        .read(true)
         .append(true)
         .open(path)
         .with_context(|| format!("cannot open {}", path.display()))?;
     let _lock = lock(path)?;
-    file.write_all(line.as_bytes())
-        .with_context(|| format!("cannot write {}", path.display()))?;
-    file.sync_all()
-        .with_context(|| format!("cannot sync {}", path.display()))?;
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)
+        .with_context(|| format!("cannot read {}", path.display()))?;
+    let (whole, tail) = bytes.split_at(
+        bytes
+            .iter()
+            .rposition(|&byte| byte == b'\n')
+            .map_or(0, |at| at + 1),
+    );
+    let mut len = bytes.len() as u64;
+    let mut out = Vec::new();
+    if is_torn(tail) {
+        len = whole.len() as u64;
+        set_aside(path, &file, len, tail)?;
+    } else if !tail.is_empty() {
+        out.push(b'\n');
+    }
+    serde_json::to_writer(&mut out, lesson)?;
+    out.push(b'\n');
+    let written = file.write_all(&out).and_then(|()| file.sync_all());
+    if written.is_err() {
+        // If this fails too, the next append finds a torn line and sets it aside.
+        let _ = file.set_len(len);
+    }
+    written.with_context(|| format!("cannot write {}", path.display()))
+}
+
+/// Whether an unterminated last line is a write that never finished: not a
+/// whole JSON value, possibly cut inside a character.
+fn is_torn(tail: &[u8]) -> bool {
+    !tail.trim_ascii().is_empty() && serde_json::from_slice::<IgnoredAny>(tail).is_err()
+}
+
+/// Move the torn last line out of the journal, which is `keep` bytes long
+/// without it, into `<journal>.torn`.
+fn set_aside(path: &Path, journal: &File, keep: u64, torn: &[u8]) -> Result<()> {
+    let aside = beside(path, ".torn")?;
+    OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&aside)
+        .and_then(|mut file| {
+            file.write_all(torn)?;
+            file.write_all(b"\n")?;
+            file.sync_all()
+        })
+        .with_context(|| format!("cannot write {}", aside.display()))?;
+    journal
+        .set_len(keep)
+        .and_then(|()| journal.sync_all())
+        .with_context(|| format!("cannot cut {}", path.display()))?;
+    eprintln!(
+        "warning: {}: {} bytes of an unfinished last line moved to {}",
+        path.display(),
+        torn.len(),
+        aside.display()
+    );
     Ok(())
 }
 
-/// Lock the journal at `path`, which exists; the lock lasts as long as the
-/// returned file. A link and its target share one lock.
-fn lock(path: &Path) -> Result<std::fs::File> {
-    let mut name = std::fs::canonicalize(path)
-        .with_context(|| format!("cannot resolve {}", path.display()))?
+/// The file `<journal><suffix>` beside the file the journal path leads to, so
+/// that a link and its target agree on it. The journal exists.
+fn beside(journal: &Path, suffix: &str) -> Result<PathBuf> {
+    let mut name = std::fs::canonicalize(journal)
+        .with_context(|| format!("cannot resolve {}", journal.display()))?
         .into_os_string();
-    name.push(".lock");
+    name.push(suffix);
+    Ok(PathBuf::from(name))
+}
+
+/// Lock the journal at `path`, which exists; the lock lasts as long as the
+/// returned file.
+fn lock(path: &Path) -> Result<File> {
+    let name = beside(path, ".lock")?;
     let file = OpenOptions::new()
         .create(true)
         .truncate(false)
         .write(true)
         .open(&name)
-        .with_context(|| format!("cannot open lock {}", Path::new(&name).display()))?;
+        .with_context(|| format!("cannot open lock {}", name.display()))?;
     file.lock()
         .with_context(|| format!("cannot lock {}", path.display()))?;
     Ok(file)
 }
 
-/// Read all lessons from `path`; a missing file is an empty list. A
-/// malformed line (including an unknown field) or a validation failure
-/// errors with the path and line number.
-pub fn load(path: &Path) -> Result<Vec<Lesson>> {
-    if !path.exists() {
-        return Ok(Vec::new());
-    }
-    let text =
-        std::fs::read_to_string(path).with_context(|| format!("cannot read {}", path.display()))?;
-    let mut out = Vec::new();
-    for (idx, line) in text.lines().enumerate() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
+/// What a read of the journal found.
+#[derive(Debug, Default)]
+pub struct Journal {
+    /// The lines that are lessons, in file order.
+    pub lessons: Vec<Lesson>,
+    /// The lines that are not, in file order.
+    pub broken: Vec<BrokenLine>,
+}
+
+/// One line that is no lesson.
+#[derive(Debug)]
+pub struct BrokenLine {
+    /// Its number in the file, from 1.
+    pub line: usize,
+    pub reason: String,
+}
+
+/// Read the journal at `path`; a missing file is an empty one. A line that is
+/// no lesson (half written, malformed, with an unknown field or a refused
+/// value) is returned with its number and does not stop the read.
+pub fn read(path: &Path) -> Result<Journal> {
+    let bytes = match std::fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(err) if err.kind() == ErrorKind::NotFound => Vec::new(),
+        Err(err) => return Err(err).with_context(|| format!("cannot read {}", path.display())),
+    };
+    let mut journal = Journal::default();
+    for (idx, line) in bytes.split(|&byte| byte == b'\n').enumerate() {
+        let line = line.trim_ascii();
+        if line.is_empty() {
             continue;
         }
-        let lesson: Lesson = serde_json::from_str(trimmed)
-            .with_context(|| format!("{}:{}: malformed JSON line", path.display(), idx + 1))?;
-        validate(&lesson)
-            .with_context(|| format!("{}:{}: invalid lesson", path.display(), idx + 1))?;
-        out.push(lesson);
+        match parse(line) {
+            Ok(lesson) => journal.lessons.push(lesson),
+            Err(err) => journal.broken.push(BrokenLine {
+                line: idx + 1,
+                reason: format!("{err:#}"),
+            }),
+        }
     }
-    Ok(out)
+    Ok(journal)
+}
+
+fn parse(line: &[u8]) -> Result<Lesson> {
+    let lesson: Lesson = serde_json::from_slice(line).context("malformed JSON line")?;
+    validate(&lesson).context("invalid lesson")?;
+    Ok(lesson)
 }
 
 /// Count lessons per `(kind, tier, offer)`.
@@ -211,7 +306,7 @@ mod tests {
         let second = lines.next().unwrap();
         assert!(!second.contains("\"tier\""), "{text}");
         assert!(text.contains("\"order_id\":\"o-9\""), "{text}");
-        let loaded = load(&path).unwrap();
+        let loaded = read(&path).unwrap().lessons;
         assert_eq!(loaded.len(), 2, "{loaded:?}");
         assert_eq!(loaded[0].kind, "act");
         assert_eq!(loaded[0].tier, "fast");
@@ -223,7 +318,7 @@ mod tests {
     #[test]
     fn missing_file_is_empty() {
         let dir = tempfile::tempdir().unwrap();
-        let loaded = load(&dir.path().join("no-lessons.jsonl")).unwrap();
+        let loaded = read(&dir.path().join("no-lessons.jsonl")).unwrap().lessons;
         assert!(loaded.is_empty());
         assert!(counts(&loaded).is_empty());
     }
@@ -263,35 +358,27 @@ mod tests {
     }
 
     #[test]
-    fn unknown_field_and_bad_lines_report_path_and_line() {
+    fn every_bad_line_is_named_and_the_good_ones_are_read() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("lessons.jsonl");
+        let good =
+            "{\"kind\":\"act\",\"offer\":\"acc/m1\",\"lesson\":\"ok\",\"by\":\"r\",\"ts\":1}";
         std::fs::write(
             &path,
-            "{\"kind\":\"act\",\"offer\":\"acc/m1\",\"lesson\":\"ok\",\"by\":\"r\",\"ts\":1}\n\
-             {\"kind\":\"act\",\"offer\":\"acc/m1\",\"lesson\":\"x\",\"by\":\"r\",\"ts\":2,\"bogus\":1}\n",
+            format!(
+                "{good}\n{}\n\n{{bad json\n{}\n{good}\n",
+                good.replace("\"ts\":1", "\"ts\":2,\"bogus\":1"),
+                good.replace("\"act\"", "\"\""),
+            ),
         )
         .unwrap();
-        let err = load(&path).unwrap_err();
-        let text = format!("{err:#}");
-        assert!(text.contains("lessons.jsonl:2"), "{text}");
-        assert!(text.contains("malformed JSON line"), "{text}");
-
-        std::fs::write(&path, "{bad json\n").unwrap();
-        let err = load(&path).unwrap_err();
-        let text = format!("{err:#}");
-        assert!(text.contains("lessons.jsonl:1"), "{text}");
-
-        // Syntactically valid JSON that fails validation names the field too.
-        std::fs::write(
-            &path,
-            "{\"kind\":\"\",\"offer\":\"acc/m1\",\"lesson\":\"x\",\"by\":\"r\",\"ts\":2}\n",
-        )
-        .unwrap();
-        let err = load(&path).unwrap_err();
-        let text = format!("{err:#}");
-        assert!(text.contains("lessons.jsonl:1"), "{text}");
-        assert!(text.contains("kind"), "{text}");
+        let journal = read(&path).unwrap();
+        assert_eq!(journal.lessons.len(), 2);
+        let lines: Vec<usize> = journal.broken.iter().map(|b| b.line).collect();
+        assert_eq!(lines, [2, 4, 5]);
+        assert!(journal.broken[0].reason.contains("bogus"));
+        assert!(journal.broken[1].reason.contains("malformed JSON line"));
+        assert!(journal.broken[2].reason.contains("kind"));
     }
 
     #[test]

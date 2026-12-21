@@ -251,8 +251,7 @@ fn report_counts_lessons_and_suggest_is_unchanged() {
     assert!(ok, "report human: {err}");
     assert!(out.contains("lessons"), "{out}");
 
-    // Suggest picks the same winner (cheapest proven) and still exits 0
-    // with a malformed lessons file failing the command.
+    // Suggest picks the same winner (cheapest proven).
     let (ok, out, err) = run(&[
         "learn",
         "suggest",
@@ -269,24 +268,6 @@ fn report_counts_lessons_and_suggest_is_unchanged() {
     ]);
     assert!(ok, "suggest: {err}");
     assert!(out.contains("offer=acc/m2/a2"), "{out}");
-
-    std::fs::write(&lessons, "{bad json\n").unwrap();
-    let (ok, _out, err) = run(&[
-        "learn",
-        "suggest",
-        "--kind",
-        "act",
-        "--runs",
-        &path_str(&runs),
-        "--results",
-        &path_str(&results),
-        "--events",
-        &path_str(&events),
-        "--lessons",
-        &path_str(&lessons),
-    ]);
-    assert!(!ok, "malformed lessons must fail suggest");
-    assert!(err.contains("malformed JSON line"), "{err}");
 }
 
 #[test]
@@ -319,4 +300,123 @@ fn add_waits_for_the_journal_lock_also_through_a_link() {
             before.lines().count() + 1
         );
     }
+}
+
+/// Run one reading command over the fixture's journals and `lessons`.
+fn over_fixture(dir: &Path, lessons: &Path, command: &[&str]) -> (bool, String, String) {
+    let (runs, results, events) = (
+        path_str(&dir.join("runs.jsonl")),
+        path_str(&dir.join("no-results.jsonl")),
+        path_str(&dir.join("events.jsonl")),
+    );
+    let lessons = path_str(lessons);
+    let mut args = vec!["learn"];
+    args.extend_from_slice(command);
+    args.extend(["--runs", &runs, "--results", &results, "--events", &events]);
+    args.extend(["--lessons", &lessons]);
+    run(&args)
+}
+
+const READING: [&[&str]; 6] = [
+    &["report"],
+    &["report", "--json"],
+    &["suggest", "--kind", "act"],
+    &["suggest", "--kind", "act", "--json"],
+    &["escalate", "--kind", "act", "--failed-offer", "acc/m1/a1"],
+    &[
+        "escalate",
+        "--kind",
+        "act",
+        "--failed-offer",
+        "acc/m1/a1",
+        "--json",
+    ],
+];
+
+const GOOD: &str =
+    r#"{"kind":"act","tier":"fast","offer":"acc/m1/a1","lesson":"short brief","by":"r1","ts":1}"#;
+
+#[test]
+fn a_broken_lesson_line_is_named_and_counted_and_the_answer_stays() {
+    let dir = tempfile::tempdir().unwrap();
+    fixture(dir.path());
+    let lessons = dir.path().join("lessons.jsonl");
+    let unknown = GOOD.replace("\"ts\":1", "\"ts\":1,\"bogus\":1");
+    let refused = GOOD.replace("\"act\"", "\"\"");
+    for tail in [
+        // Half written, and cut inside a character.
+        b"{\"kind\":\"ac".to_vec(),
+        b"{\"kind\":\"act\",\"lesson\":\"\xc3".to_vec(),
+        // Finished lines that are no lesson.
+        b"{bad json\n".to_vec(),
+        format!("{unknown}\n").into_bytes(),
+        format!("{refused}\n").into_bytes(),
+        b"\xff\xfe\n".to_vec(),
+    ] {
+        for command in READING {
+            std::fs::write(&lessons, format!("{GOOD}\n")).unwrap();
+            let (ok, clean, err) = over_fixture(dir.path(), &lessons, command);
+            assert!(ok && !err.contains("not read"), "{command:?}: {err}");
+
+            let mut bytes = format!("{GOOD}\n").into_bytes();
+            bytes.extend_from_slice(&tail);
+            std::fs::write(&lessons, &bytes).unwrap();
+            let (ok, out, err) = over_fixture(dir.path(), &lessons, command);
+            assert!(ok, "{command:?} {tail:?}: {err}");
+            assert_eq!(out, clean, "{command:?} {tail:?}");
+            assert!(err.contains("line 2 is not read"), "{command:?}: {err}");
+            assert!(
+                err.contains("1 lesson line(s) not read"),
+                "{command:?}: {err}"
+            );
+            // Reading changes nothing.
+            assert_eq!(std::fs::read(&lessons).unwrap(), bytes);
+        }
+        let (ok, _out, err) = run(&["learn", "verify", "--lessons", &path_str(&lessons)]);
+        assert!(!ok, "verify must fail on {tail:?}");
+        assert!(err.contains(":2:"), "{err}");
+        let (ok, out, err) = run(&["learn", "list", "--lessons", &path_str(&lessons)]);
+        assert!(ok, "list: {err}");
+        assert_eq!(out.lines().count(), 1, "{out}");
+        assert!(err.contains("line 2 is not read"), "{err}");
+    }
+}
+
+#[test]
+fn add_sets_a_torn_line_aside_and_keeps_the_new_lesson() {
+    let dir = tempfile::tempdir().unwrap();
+    let real = dir.path().join("real");
+    std::fs::create_dir(&real).unwrap();
+    let journal = real.join("lessons.jsonl");
+    let link = dir.path().join("lessons.jsonl");
+    std::os::unix::fs::symlink(&journal, &link).unwrap();
+    std::fs::write(&journal, format!("{GOOD}\n{{\"kind\":\"ac")).unwrap();
+
+    let (ok, _out, err) = add(&link, "act", "fast", "acc/m2/a2", "log first", "o-1");
+    assert!(ok, "add: {err}");
+    assert!(err.contains("lessons.jsonl.torn"), "{err}");
+    assert_eq!(
+        std::fs::read_to_string(real.join("lessons.jsonl.torn")).unwrap(),
+        "{\"kind\":\"ac\n"
+    );
+    let text = std::fs::read_to_string(&journal).unwrap();
+    assert_eq!(text.lines().count(), 2, "{text}");
+    assert_eq!(text.lines().next(), Some(GOOD));
+    let (ok, out, err) = run(&["learn", "verify", "--lessons", &path_str(&journal)]);
+    assert!(ok && out.contains("lessons ok: 2"), "{out}{err}");
+}
+
+#[test]
+fn add_finishes_a_whole_line_that_lacks_its_newline() {
+    let dir = tempfile::tempdir().unwrap();
+    let lessons = dir.path().join("lessons.jsonl");
+    std::fs::write(&lessons, GOOD).unwrap();
+
+    let (ok, _out, err) = add(&lessons, "act", "fast", "acc/m2/a2", "log first", "o-1");
+    assert!(ok, "add: {err}");
+    let text = std::fs::read_to_string(&lessons).unwrap();
+    assert_eq!(text.lines().count(), 2, "{text}");
+    assert!(!dir.path().join("lessons.jsonl.torn").exists());
+    let (ok, out, err) = run(&["learn", "verify", "--lessons", &path_str(&lessons)]);
+    assert!(ok && out.contains("lessons ok: 2"), "{out}{err}");
 }

@@ -95,7 +95,7 @@ pub struct SuggestArgs {
     /// Path to outcomes kept in a file of their own, read with the events journal
     #[arg(long)]
     pub outcomes: Option<PathBuf>,
-    /// Path to the lesson journal (validated)
+    /// Path to the lesson journal (its broken lines are named)
     #[arg(long, default_value = "lessons.jsonl")]
     pub lessons: PathBuf,
     /// Kind to suggest for
@@ -126,7 +126,7 @@ pub struct EscalateArgs {
     /// Path to outcomes kept in a file of their own, read with the events journal
     #[arg(long)]
     pub outcomes: Option<PathBuf>,
-    /// Path to the lesson journal (validated)
+    /// Path to the lesson journal (its broken lines are named)
     #[arg(long, default_value = "lessons.jsonl")]
     pub lessons: PathBuf,
     /// Kind the failed offer belongs to
@@ -240,7 +240,7 @@ fn run_add(args: AddArgs) -> ExitCode {
 }
 
 fn run_list(args: ListArgs) -> ExitCode {
-    let lessons = match crate::lessons::load(&args.lessons) {
+    let lessons = match readable_lessons(&args.lessons) {
         Ok(lessons) => lessons,
         Err(err) => {
             eprintln!("{err:#}");
@@ -272,16 +272,48 @@ fn run_list(args: ListArgs) -> ExitCode {
 }
 
 fn run_verify(args: VerifyArgs) -> ExitCode {
-    match crate::lessons::load(&args.lessons) {
-        Ok(lessons) => {
-            println!("lessons ok: {}", lessons.len());
-            ExitCode::SUCCESS
-        }
+    let journal = match crate::lessons::read(&args.lessons) {
+        Ok(journal) => journal,
         Err(err) => {
             eprintln!("{err:#}");
-            ExitCode::from(1)
+            return ExitCode::from(1);
         }
+    };
+    if journal.broken.is_empty() {
+        println!("lessons ok: {}", journal.lessons.len());
+        return ExitCode::SUCCESS;
     }
+    for broken in &journal.broken {
+        eprintln!(
+            "{}:{}: {}",
+            args.lessons.display(),
+            broken.line,
+            broken.reason
+        );
+    }
+    ExitCode::from(1)
+}
+
+/// The lessons that can be read. Each line that cannot is named on standard
+/// error, followed by their number.
+fn readable_lessons(path: &std::path::Path) -> Result<Vec<crate::lessons::Lesson>, anyhow::Error> {
+    let journal = crate::lessons::read(path)?;
+    for broken in &journal.broken {
+        eprintln!(
+            "warning: {}: line {} is not read: {}",
+            path.display(),
+            broken.line,
+            broken.reason
+        );
+    }
+    if !journal.broken.is_empty() {
+        eprintln!(
+            "warning: {}: {} lesson line(s) not read",
+            path.display(),
+            journal.broken.len()
+        );
+    }
+    Ok(journal.lessons)
 }
 
 /// caiu's figures for the journals, with standard error told what no row shows.
@@ -307,7 +339,7 @@ fn with_lessons(
     rows: Vec<caiu::report::SummaryRow>,
     lessons_path: &std::path::Path,
 ) -> Result<Vec<Row>, anyhow::Error> {
-    let lessons = crate::lessons::load(lessons_path)?;
+    let lessons = readable_lessons(lessons_path)?;
     let counts = crate::lessons::counts(&lessons);
     Ok(rows
         .into_iter()
@@ -393,9 +425,8 @@ fn table_line(row: &Row) -> String {
 }
 
 fn run_suggest(args: SuggestArgs) -> ExitCode {
-    // --lessons is validated (a malformed journal fails the command) but
-    // does not affect the choice.
-    if let Err(err) = crate::lessons::load(&args.lessons) {
+    // The lessons do not affect the choice: a broken line is only named.
+    if let Err(err) = readable_lessons(&args.lessons) {
         eprintln!("{err:#}");
         return ExitCode::from(1);
     }
@@ -467,9 +498,8 @@ fn incomplete_mark(cost_unknown_pieces: usize) -> String {
 }
 
 fn run_escalate(args: EscalateArgs) -> ExitCode {
-    // --lessons is validated (a malformed journal fails the command) but
-    // does not affect the choice.
-    if let Err(err) = crate::lessons::load(&args.lessons) {
+    // The lessons do not affect the choice: a broken line is only named.
+    if let Err(err) = readable_lessons(&args.lessons) {
         eprintln!("{err:#}");
         return ExitCode::from(1);
     }
