@@ -113,11 +113,15 @@ pub struct Escalation {
     pub first_pass_rate: Option<f64>,
 }
 
-/// The `suggest` ordering, shared by every choice: lowest cost per landed
-/// order, then fewest attempts, then the lexicographically smallest offer.
+/// The `suggest` ordering, shared by every choice: a complete cost figure before
+/// an incomplete one (a missing cost makes an offer look cheaper than it is), then
+/// lowest cost per landed order, then fewest attempts, then the lexicographically
+/// smallest offer.
 fn compare_candidates(a: &SummaryRow, a_cost: f64, b: &SummaryRow, b_cost: f64) -> Ordering {
-    a_cost
-        .total_cmp(&b_cost)
+    let incomplete = |r: &SummaryRow| r.landed_orders > r.costed_landed_orders;
+    incomplete(a)
+        .cmp(&incomplete(b))
+        .then_with(|| a_cost.total_cmp(&b_cost))
         .then_with(|| a.attempts.cmp(&b.attempts))
         .then_with(|| a.offer.cmp(&b.offer))
 }
@@ -139,8 +143,9 @@ fn costed_rows<'a>(
 ///
 /// Rows are filtered to `kind` (and `tier` when given), then to those with
 /// `costed_landed_orders >= min_landed` and a known `cost_per_landed_order`. The
-/// winner has the lowest `cost_per_landed_order`; ties go to the lowest
-/// `attempts`, then the lexicographically smallest `offer`. `Ok(None)` when
+/// winner has a complete cost figure if any row has one, and among those the lowest
+/// `cost_per_landed_order`; ties go to the lowest `attempts`, then the
+/// lexicographically smallest `offer`. `Ok(None)` when
 /// nothing qualifies; callers print `not_enough_known` (`--json`, [`answer`]) or
 /// `no proven offer yet for kind …` (human). The `Result` leaves room for
 /// checks that can fail without changing this signature.
@@ -251,6 +256,25 @@ mod tests {
         assert_eq!(s.offer, "b", "{s:?}");
         assert_eq!(s.cost_per_landed_order, 1.5, "{s:?}");
         assert_eq!(s.landed_pieces, 3, "{s:?}");
+    }
+
+    #[test]
+    fn a_complete_figure_ranks_before_a_cheaper_incomplete_one() {
+        // One landed piece of `cheap` has no cost, so its figure looks lower than it is.
+        let mut cheap = landed(row("act", "fast", "cheap", 1), 2, 1.0);
+        cheap.landed_orders = 3;
+        let rows = vec![
+            cheap,
+            landed(row("act", "fast", "dear", 1), 2, 5.0),
+            landed(row("act", "fast", "failed", 1), 2, 9.0),
+        ];
+        let s = suggest(&rows, "act", None, 1).unwrap().unwrap();
+        assert_eq!(s.offer, "dear", "{s:?}");
+        let e = escalate(&rows, "act", None, "failed", 1).unwrap().unwrap();
+        assert_eq!(e.offer, "dear", "{e:?}");
+        // Alone it may still be named, and says what it misses.
+        let s = suggest(&rows[..1], "act", None, 1).unwrap().unwrap();
+        assert_eq!((s.offer.as_str(), s.cost_unknown_pieces), ("cheap", 1));
     }
 
     #[test]
