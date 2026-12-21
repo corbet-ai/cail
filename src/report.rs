@@ -77,6 +77,9 @@ pub struct SummaryRow {
     /// Verdict events (`LAND` and `FIX`) per order, averaged over this
     /// offer's orders; `0.0` when it has no orders.
     pub review_rounds_per_order: f64,
+    /// Lessons in the lesson journal for this `(kind, tier, offer)`;
+    /// `0` until the CLI joins the journal onto the rows.
+    pub lessons: usize,
 }
 
 /// A reviewer verdict on one order: `LAND` (accepted) or `FIX` (another
@@ -391,6 +394,7 @@ pub fn summarize_with_events(
                 } else {
                     0.0
                 },
+                lessons: 0,
             }
         })
         .collect())

@@ -54,7 +54,7 @@ pub struct ReportArgs {
     /// Path to the events journal with LAND/FIX verdicts
     #[arg(long, default_value = "u/events.jsonl")]
     pub events: PathBuf,
-    /// Path to the lesson journal (accepted and ignored until the lesson slice)
+    /// Path to the lesson journal (counted per row)
     #[arg(long, default_value = "lessons.jsonl")]
     pub lessons: PathBuf,
     /// Emit JSON output
@@ -73,7 +73,7 @@ pub struct SuggestArgs {
     /// Path to the events journal with LAND/FIX verdicts
     #[arg(long, default_value = "u/events.jsonl")]
     pub events: PathBuf,
-    /// Path to the lesson journal (accepted and ignored until the lesson slice)
+    /// Path to the lesson journal (validated)
     #[arg(long, default_value = "lessons.jsonl")]
     pub lessons: PathBuf,
     /// Kind to suggest for
@@ -93,7 +93,7 @@ pub struct SuggestArgs {
 #[derive(Debug, clap::Args)]
 pub struct AddArgs {
     /// Path to the lesson journal
-    #[arg(long)]
+    #[arg(long, default_value = "lessons.jsonl")]
     pub lessons: PathBuf,
     /// Kind the lesson applies to
     #[arg(long)]
@@ -118,7 +118,7 @@ pub struct AddArgs {
 #[derive(Debug, clap::Args)]
 pub struct ListArgs {
     /// Path to the lesson journal
-    #[arg(long)]
+    #[arg(long, default_value = "lessons.jsonl")]
     pub lessons: PathBuf,
     /// Filter by kind
     #[arg(long)]
@@ -134,7 +134,7 @@ pub struct ListArgs {
 #[derive(Debug, clap::Args)]
 pub struct VerifyArgs {
     /// Path to the lesson journal
-    #[arg(long)]
+    #[arg(long, default_value = "lessons.jsonl")]
     pub lessons: PathBuf,
 }
 
@@ -149,22 +149,112 @@ fn run_learn(args: LearnArgs) -> ExitCode {
     match args.command {
         LearnCommand::Report(report_args) => run_report(report_args),
         LearnCommand::Suggest(suggest_args) => run_suggest(suggest_args),
-        LearnCommand::Add(_) | LearnCommand::List(_) | LearnCommand::Verify(_) => {
-            eprintln!("not implemented yet");
-            ExitCode::from(2)
-        }
+        LearnCommand::Add(add_args) => run_add(add_args),
+        LearnCommand::List(list_args) => run_list(list_args),
+        LearnCommand::Verify(verify_args) => run_verify(verify_args),
     }
 }
 
-fn run_report(args: ReportArgs) -> ExitCode {
-    // --lessons is accepted and ignored until the lesson slice.
-    let rows = match crate::report::summarize_with_events(&args.runs, &args.results, &args.events) {
-        Ok(rows) => rows,
+fn now_unix_seconds() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+fn run_add(args: AddArgs) -> ExitCode {
+    let lesson = crate::lessons::Lesson {
+        kind: args.kind,
+        tier: args.tier.unwrap_or_default(),
+        offer: args.offer,
+        lesson: args.lesson,
+        by: args.by,
+        order_id: args.order_id.unwrap_or_default(),
+        ts: now_unix_seconds(),
+    };
+    if let Err(err) = crate::lessons::append(&args.lessons, &lesson) {
+        eprintln!("{err:#}");
+        return ExitCode::from(1);
+    }
+    println!(
+        "lesson recorded for kind={} offer={}",
+        lesson.kind, lesson.offer
+    );
+    ExitCode::SUCCESS
+}
+
+fn run_list(args: ListArgs) -> ExitCode {
+    let lessons = match crate::lessons::load(&args.lessons) {
+        Ok(lessons) => lessons,
         Err(err) => {
             eprintln!("{err:#}");
             return ExitCode::from(1);
         }
     };
+    let filtered: Vec<&crate::lessons::Lesson> = lessons
+        .iter()
+        .filter(|l| args.kind.as_deref().is_none_or(|k| l.kind == k))
+        .filter(|l| args.offer.as_deref().is_none_or(|o| l.offer == o))
+        .collect();
+    if args.json {
+        match serde_json::to_string_pretty(&filtered) {
+            Ok(text) => println!("{text}"),
+            Err(err) => {
+                eprintln!("{err:#}");
+                return ExitCode::from(1);
+            }
+        }
+    } else {
+        for lesson in filtered {
+            println!(
+                "{} {} {} {} {} {}",
+                lesson.ts, lesson.kind, lesson.tier, lesson.offer, lesson.by, lesson.lesson
+            );
+        }
+    }
+    ExitCode::SUCCESS
+}
+
+fn run_verify(args: VerifyArgs) -> ExitCode {
+    match crate::lessons::load(&args.lessons) {
+        Ok(lessons) => {
+            println!("lessons ok: {}", lessons.len());
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            eprintln!("{err:#}");
+            ExitCode::from(1)
+        }
+    }
+}
+
+fn join_lessons(
+    rows: &mut [crate::report::SummaryRow],
+    lessons_path: &std::path::Path,
+) -> Result<(), anyhow::Error> {
+    let lessons = crate::lessons::load(lessons_path)?;
+    let counts = crate::lessons::counts(&lessons);
+    for row in rows.iter_mut() {
+        row.lessons = counts
+            .get(&(row.kind.clone(), row.tier.clone(), row.offer.clone()))
+            .copied()
+            .unwrap_or(0);
+    }
+    Ok(())
+}
+
+fn run_report(args: ReportArgs) -> ExitCode {
+    let mut rows =
+        match crate::report::summarize_with_events(&args.runs, &args.results, &args.events) {
+            Ok(rows) => rows,
+            Err(err) => {
+                eprintln!("{err:#}");
+                return ExitCode::from(1);
+            }
+        };
+    if let Err(err) = join_lessons(&mut rows, &args.lessons) {
+        eprintln!("{err:#}");
+        return ExitCode::from(1);
+    }
     if args.json {
         match serde_json::to_string_pretty(&rows) {
             Ok(text) => println!("{text}"),
@@ -175,7 +265,7 @@ fn run_report(args: ReportArgs) -> ExitCode {
         }
     } else {
         println!(
-            "kind tier offer attempts passed first_pass_rate median_s cost_per_passed_gate landed cost_per_landed_order rounds"
+            "kind tier offer attempts passed first_pass_rate median_s cost_per_passed_gate landed cost_per_landed_order rounds lessons"
         );
         for row in &rows {
             let rate = row
@@ -188,7 +278,7 @@ fn run_report(args: ReportArgs) -> ExitCode {
                 .cost_per_landed_order
                 .map_or_else(|| "-".to_string(), |v| format!("{v:.4}"));
             println!(
-                "{} {} {} {} {} {} {:.1} {} {} {} {:.2}",
+                "{} {} {} {} {} {} {:.1} {} {} {} {:.2} {}",
                 row.kind,
                 row.tier,
                 row.offer,
@@ -199,7 +289,8 @@ fn run_report(args: ReportArgs) -> ExitCode {
                 cost,
                 row.landed_orders,
                 landed_cost,
-                row.review_rounds_per_order
+                row.review_rounds_per_order,
+                row.lessons
             );
         }
     }
@@ -207,7 +298,12 @@ fn run_report(args: ReportArgs) -> ExitCode {
 }
 
 fn run_suggest(args: SuggestArgs) -> ExitCode {
-    // --lessons is accepted and ignored until the lesson slice.
+    // --lessons is validated (a malformed journal fails the command) but
+    // does not affect the choice.
+    if let Err(err) = crate::lessons::load(&args.lessons) {
+        eprintln!("{err:#}");
+        return ExitCode::from(1);
+    }
     let rows = match crate::report::summarize_with_events(&args.runs, &args.results, &args.events) {
         Ok(rows) => rows,
         Err(err) => {

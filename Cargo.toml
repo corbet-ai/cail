@@ -1,6 +1,6 @@
 [package]
 name = "cail"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 description = "Learning: quality-gate feedback into cost per accepted result, and a lesson journal per kind and tier"
 repository = "https://git.corbet.ch/corbet-ai/cail"

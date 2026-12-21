@@ -6,5 +6,6 @@
 //! failures.
 
 pub mod cli;
+pub mod lessons;
 pub mod report;
 pub mod suggest;

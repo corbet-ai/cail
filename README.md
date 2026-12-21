@@ -10,11 +10,16 @@
 
 | Command | Status | Description |
 |---|---|---|
-| `cail learn report` | implemented | Report cost per accepted result per kind, tier, and offer, including landed orders, cost per landed order, and review rounds per order from `LAND`/`FIX` verdicts. Defaults read `u/runs.jsonl`, `b/results.jsonl`, and `u/events.jsonl` (read-only; missing files are empty inputs) |
-| `cail learn suggest` | implemented | Name the cheapest proven offer for a kind (and optional tier) with at least `--min-landed` landed orders. Defaults read `u/runs.jsonl`, `b/results.jsonl`, and `u/events.jsonl`; with `--json`, no qualifying offer prints `null` and the human output prints `no proven offer yet for kind …`, both exiting 0 |
-| `cail learn add` | planned (exits 2 in this slice) | Add a lesson to the journal |
-| `cail learn list` | planned (exits 2 in this slice) | List lessons from the journal |
-| `cail learn verify` | planned (exits 2 in this slice) | Verify the lesson journal |
+| `cail learn report` | implemented | Report cost per accepted result per kind, tier, and offer, including landed orders, cost per landed order, review rounds per order from `LAND`/`FIX` verdicts, and a `lessons` count per row from the lesson journal. Defaults read `u/runs.jsonl`, `b/results.jsonl`, `u/events.jsonl`, and `lessons.jsonl` (read-only; missing files are empty inputs) |
+| `cail learn suggest` | implemented | Name the cheapest proven offer for a kind (and optional tier) with at least `--min-landed` landed orders. Defaults read `u/runs.jsonl`, `b/results.jsonl`, and `u/events.jsonl`; the lesson journal is validated but does not affect the choice. With `--json`, no qualifying offer prints `null` and the human output prints `no proven offer yet for kind …`, both exiting 0 |
+| `cail learn add` | implemented | Append a lesson to the journal (`--kind`, `--tier`, `--offer`, `--lesson`, `--by`, `--order-id`) and print `lesson recorded for kind=<k> offer=<o>` |
+| `cail learn list` | implemented | List lessons (`ts kind tier offer by lesson`, or `--json`), filtered by exact `--kind` and/or `--offer`. A missing journal is empty output, exit 0 |
+| `cail learn verify` | implemented | Print `lessons ok: <n>` when every journal line validates; otherwise exit 1 naming the path and line |
+
+The lesson journal (`lessons.jsonl`, one JSON line per lesson, append-only)
+has the line shape `{"kind": "...", "tier": "...", "offer": "account/model/access", "lesson": "...", "by": "...", "order_id": "...", "ts": 0}`; `tier` and `order_id` are omitted when empty, and `ts` is Unix seconds written at add time. Appends assume a single writer at a time and are synced to disk; there is no locking. Unknown JSON fields on a journal line are rejected on read.
+
+Next release tag: `cail-v0.2.0`.
 
 ## Build and check
 
