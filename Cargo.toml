@@ -14,7 +14,7 @@ path = "src/main.rs"
 [dependencies]
 anyhow = "1.0.105"
 # The one writer and reader of our journals of lines; without its features it needs serde_json only.
-cfrgl = { git = "https://git.corbet.ch/corbet-forge/cidl.git", rev = "d8d8de541536d9978a21a5d2312a45550c145e25", default-features = false }
+cfrgl = { git = "https://git.corbet.ch/corbet-forge/cidl.git", rev = "aae407c850c359b06bdcced5457e442c8a6a5aaa", version = "0.5.5", default-features = false }
 caiu = { git = "https://git.corbet.ch/corbet-ai/caiu.git", rev = "b688c2a202054252680f9e827feacbcb5d48cf2a" }
 clap = { version = "4.6.10", features = ["derive"] }
 serde = { version = "1.0.230", features = ["derive"] }
