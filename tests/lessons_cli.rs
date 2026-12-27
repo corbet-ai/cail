@@ -431,3 +431,51 @@ fn add_finishes_a_whole_line_that_lacks_its_newline() {
     let (ok, out, err) = run(&["learn", "verify", "--lessons", &path_str(&lessons)]);
     assert!(ok && out.contains("lessons ok: 2"), "{out}{err}");
 }
+
+#[test]
+fn whitespace_offer_rejected_and_control_chars_stay_single_line() {
+    let dir = tempfile::tempdir().unwrap();
+    let lessons = dir.path().join("lessons.jsonl");
+
+    let (ok, _out, err) = add(&lessons, "act", "fast", " / ", "text", "o-1");
+    assert!(!ok, "whitespace-only offer segments must fail");
+    assert!(err.contains("offer"), "{err}");
+
+    let (ok, _out, err) = add(
+        &lessons,
+        "act",
+        "fast",
+        "acc/m1/a1",
+        "ok\n0 act fast a/b x forged",
+        "o-1",
+    );
+    assert!(ok, "add newline lesson: {err}");
+    let (ok, _out, err) = add(
+        &lessons,
+        "act",
+        "fast",
+        "acc/m2/a2",
+        "line\rwith\x1besc",
+        "o-2",
+    );
+    assert!(ok, "add control lesson: {err}");
+
+    let (ok, out, err) = run(&["learn", "list", "--lessons", &path_str(&lessons)]);
+    assert!(ok, "list: {err}");
+    assert_eq!(out.lines().count(), 2, "{out:?}");
+    assert!(!out.contains('\r'), "{out:?}");
+    assert!(!out.contains('\x1b'), "{out:?}");
+
+    let (ok, out, err) = run(&["learn", "list", "--json", "--lessons", &path_str(&lessons)]);
+    assert!(ok, "list json: {err}");
+    let arr: serde_json::Value = serde_json::from_str(&out).expect("json");
+    assert_eq!(arr[0]["lesson"], "ok\n0 act fast a/b x forged");
+    assert_eq!(arr[1]["lesson"], "line\rwith\x1besc");
+
+    let (ok, out, err) = run(&["learn", "verify", "--lessons", &path_str(&lessons)]);
+    assert!(ok && out.contains("lessons ok: 2"), "{out}{err}");
+
+    let (ok, out, err) = add(&lessons, "act\nforged", "fast", "acc/m1/a1", "note", "o-3");
+    assert!(ok, "add kind newline: {err}");
+    assert_eq!(out.lines().count(), 1, "{out:?}");
+}

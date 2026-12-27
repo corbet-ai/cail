@@ -219,6 +219,19 @@ fn now_unix_seconds() -> u64 {
         .map_or(0, |d| d.as_secs())
 }
 
+/// Replace control characters with spaces so a field stays on one printed line.
+fn single_line(s: &str) -> std::borrow::Cow<'_, str> {
+    if s.chars().any(char::is_control) {
+        std::borrow::Cow::Owned(
+            s.chars()
+                .map(|c| if c.is_control() { ' ' } else { c })
+                .collect(),
+        )
+    } else {
+        std::borrow::Cow::Borrowed(s)
+    }
+}
+
 fn run_add(args: AddArgs) -> ExitCode {
     let lesson = crate::lessons::Lesson {
         kind: args.kind,
@@ -235,7 +248,8 @@ fn run_add(args: AddArgs) -> ExitCode {
     }
     println!(
         "lesson recorded for kind={} offer={}",
-        lesson.kind, lesson.offer
+        single_line(&lesson.kind),
+        single_line(&lesson.offer)
     );
     ExitCode::SUCCESS
 }
@@ -268,7 +282,12 @@ fn run_list(args: ListArgs) -> ExitCode {
         for lesson in filtered {
             println!(
                 "{} {} {} {} {} {}",
-                lesson.ts, lesson.kind, lesson.tier, lesson.offer, lesson.by, lesson.lesson
+                lesson.ts,
+                single_line(&lesson.kind),
+                single_line(&lesson.tier),
+                single_line(&lesson.offer),
+                single_line(&lesson.by),
+                single_line(&lesson.lesson)
             );
         }
     }
@@ -402,9 +421,9 @@ fn table_line(row: &Row) -> String {
     }
     format!(
         "{} {} {} {} {} {} {:.1} {} {} {} {} {} {} {:.2} {} {} {}",
-        r.kind,
-        r.tier,
-        r.offer,
+        single_line(&r.kind),
+        single_line(&r.tier),
+        single_line(&r.offer),
         r.attempts,
         r.total_passed,
         or_dash(r.first_pass_rate, 1),
@@ -478,16 +497,16 @@ fn run_suggest(args: SuggestArgs) -> ExitCode {
                     .map_or_else(|| "-".to_string(), |v| format!("{v:.1}%"));
                 println!(
                     "suggest kind={} tier={} offer={} cost_per_landed={:.4} landed={} first_pass_rate={}{}",
-                    s.kind,
-                    s.tier,
-                    s.offer,
+                    single_line(&s.kind),
+                    single_line(&s.tier),
+                    single_line(&s.offer),
                     s.cost_per_landed,
                     s.landed_pieces,
                     rate,
                     incomplete_mark(s.cost_unknown_pieces)
                 );
             }
-            None => println!("no proven offer yet for kind {}", args.kind),
+            None => println!("no proven offer yet for kind {}", single_line(&args.kind)),
         }
     }
     ExitCode::SUCCESS
@@ -569,10 +588,10 @@ fn run_escalate(args: EscalateArgs) -> ExitCode {
                     .map_or_else(|| "-".to_string(), |v| format!("{v:.1}%"));
                 println!(
                     "escalate kind={} tier={} from={} to={} cost_per_landed={:.4} landed={} first_pass_rate={}{}{unknown}",
-                    e.kind,
-                    e.tier,
-                    escalation.from,
-                    e.offer,
+                    single_line(&e.kind),
+                    single_line(&e.tier),
+                    single_line(&escalation.from),
+                    single_line(&e.offer),
                     e.cost_per_landed,
                     e.landed_pieces,
                     rate,
@@ -581,7 +600,8 @@ fn run_escalate(args: EscalateArgs) -> ExitCode {
             }
             crate::suggest::Found::NoneCheaper | crate::suggest::Found::NotEnoughKnown => println!(
                 "no cheaper proven offer for kind {} from {}{unknown}",
-                args.kind, escalation.from
+                single_line(&args.kind),
+                single_line(&escalation.from)
             ),
         }
     }

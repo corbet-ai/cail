@@ -216,12 +216,19 @@ pub fn escalate(
         Some(bar) => *cost < bar,
         None => complete(r),
     }));
+    let any_other_unknown = rows
+        .iter()
+        .filter(|r| r.kind == kind && tier.is_none_or(|t| r.tier == t))
+        .filter(|r| r.offer != failed_offer)
+        .any(|r| {
+            let enough = r.landed_when_started_here >= min_landed.max(1)
+                || (r.cost_per_landed_when_started_here.is_some()
+                    && r.costed_landed_when_started_here >= min_landed);
+            enough && (r.cost_per_landed_when_started_here.is_none() || !complete(r))
+        });
     let found = match offer {
         Some(offer) => Found::Offer(offer),
-        None if bar.is_some()
-            && others().next().is_some()
-            && others().all(|(r, _)| complete(r)) =>
-        {
+        None if bar.is_some() && others().next().is_some() && !any_other_unknown => {
             Found::NoneCheaper
         }
         None => Found::NotEnoughKnown,
@@ -482,5 +489,52 @@ mod tests {
         let e = named(&rows, None, "failed", 1).expect("an escalation");
         assert_eq!(s.offer, "alpha", "{s:?}");
         assert_eq!(e.offer, s.offer, "{e:?}");
+    }
+
+    #[test]
+    fn escalate_does_not_say_none_cheaper_when_another_offer_has_unknown_cost() {
+        let mut failed = landed(row("act", "fast", "failed", 1), 1, 2.0);
+        failed.landed_when_started_here = 1;
+        let mut dear = landed(row("act", "fast", "dear", 1), 1, 5.0);
+        dear.landed_when_started_here = 1;
+        let mut mostly_unknown = row("act", "fast", "mostly-unknown", 1);
+        mostly_unknown.landed_when_started_here = 3;
+        mostly_unknown.costed_landed_when_started_here = 1;
+        mostly_unknown.closed_pieces_cost_unknown_started_here = 2;
+        mostly_unknown.cost_per_landed_when_started_here = None;
+        mostly_unknown.cost_per_landed_when_started_here_incomplete = true;
+        let rows = vec![failed.clone(), dear.clone(), mostly_unknown];
+        assert_eq!(
+            escalate(&rows, "act", None, "failed", 1).unwrap().found,
+            Found::NotEnoughKnown
+        );
+
+        let mut single_unknown = row("act", "fast", "single-unknown", 1);
+        single_unknown.landed_when_started_here = 1;
+        single_unknown.costed_landed_when_started_here = 0;
+        single_unknown.cost_per_landed_when_started_here = None;
+        single_unknown.cost_per_landed_when_started_here_incomplete = true;
+        let rows = vec![failed.clone(), dear.clone(), single_unknown.clone()];
+        assert_eq!(
+            escalate(&rows, "act", None, "failed", 1).unwrap().found,
+            Found::NotEnoughKnown
+        );
+        let mut dear_two = dear.clone();
+        dear_two.landed_when_started_here = 2;
+        dear_two.costed_landed_when_started_here = 2;
+        let rows = vec![failed.clone(), dear_two.clone(), single_unknown];
+        assert_eq!(
+            escalate(&rows, "act", None, "failed", 2).unwrap().found,
+            Found::NoneCheaper
+        );
+
+        let mut incomplete_dearer = landed(row("act", "fast", "incomplete-dearer", 1), 1, 9.0);
+        incomplete_dearer.landed_when_started_here = 2;
+        incomplete_dearer.cost_per_landed_when_started_here_incomplete = true;
+        let rows = vec![failed, dear_two, incomplete_dearer];
+        assert_eq!(
+            escalate(&rows, "act", None, "failed", 2).unwrap().found,
+            Found::NotEnoughKnown
+        );
     }
 }

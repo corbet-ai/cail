@@ -73,7 +73,7 @@ pub fn validate(lesson: &Lesson) -> Result<()> {
             lesson.offer
         );
     }
-    if segments.iter().any(|s| s.is_empty()) {
+    if segments.iter().any(|s| s.trim().is_empty()) {
         anyhow::bail!(
             "offer must not contain an empty segment, got {:?}",
             lesson.offer
@@ -273,5 +273,17 @@ mod tests {
             1
         );
         assert_eq!(got.len(), 3);
+    }
+
+    #[test]
+    fn validation_rejects_whitespace_only_offer_segments() {
+        for bad_offer in [" / ", "acc/ ", " /m1", "a/ /c"] {
+            let err = Lesson::new("act", "", bad_offer, "text", "r", "", 1)
+                .expect_err(&format!("{bad_offer:?} should be rejected"));
+            assert!(
+                format!("{err:#}").contains("offer"),
+                "{bad_offer:?}: {err:#}"
+            );
+        }
     }
 }

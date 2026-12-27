@@ -335,3 +335,26 @@ fn a_failed_offer_that_never_landed_has_an_unknown_cost() {
         "{answer}"
     );
 }
+
+#[test]
+fn mostly_unknown_other_offer_prevents_none_cheaper() {
+    let dir = landed(&[
+        ("b", &[Some(1.0)]),
+        ("a", &[Some(5.0)]),
+        ("c", &[Some(9.0), None, None]),
+    ]);
+    let answer = escalate(dir.path(), "b");
+    assert_eq!(
+        said(&answer),
+        ("not_enough_known", None, false, 0),
+        "{answer}"
+    );
+
+    let dir = landed(&[("b", &[Some(1.0)]), ("a", &[Some(5.0)]), ("c", &[None])]);
+    let answer = escalate(dir.path(), "b");
+    assert_eq!(
+        said(&answer),
+        ("not_enough_known", None, false, 0),
+        "{answer}"
+    );
+}
