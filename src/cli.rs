@@ -420,14 +420,14 @@ fn table_line(row: &Row) -> String {
         landed_cost.push_str(&format!("(incomplete,left_out={left_out})"));
     }
     format!(
-        "{} {} {} {} {} {} {:.1} {} {} {} {} {} {} {:.2} {} {} {}",
+        "{} {} {} {} {} {} {} {} {} {} {} {} {} {:.2} {} {} {}",
         single_line(&r.kind),
         single_line(&r.tier),
         single_line(&r.offer),
         r.attempts,
         r.total_passed,
         or_dash(r.first_pass_rate, 1),
-        r.median_seconds,
+        or_dash(r.median_seconds, 1),
         or_dash(r.cost_per_passed_gate, 4),
         r.landed_orders,
         r.pieces_started_here,

@@ -28,7 +28,7 @@ fn journals(runs: &[String]) -> TempDir {
 
 /// A `LAND` on the slice, on all five fields of a bound verdict or on none.
 fn verdict(dir: &Path, slice: &str, bound: bool) {
-    let mut event = VerdictEvent::new("LAND", "reviewer", 1).unwrap();
+    let mut event = VerdictEvent::new("LAND", "reviewer@git.example.org", 1).unwrap();
     event.order_id = Some("o-1".into());
     event.slice_id = Some(slice.into());
     event.request_id = Some(format!("{slice}-r"));
