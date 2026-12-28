@@ -249,7 +249,26 @@ fn report_counts_lessons_and_suggest_is_unchanged() {
         &path_str(&lessons),
     ]);
     assert!(ok, "report human: {err}");
-    assert!(out.contains("lessons"), "{out}");
+    let mut lines = out.lines();
+    let headers: Vec<&str> = lines.next().expect("header").split_whitespace().collect();
+    let offer_col = headers
+        .iter()
+        .position(|&h| h == "offer")
+        .expect("offer column");
+    let lessons_col = headers
+        .iter()
+        .position(|&h| h == "lessons")
+        .expect("lessons column");
+    let human_lessons: std::collections::HashMap<&str, &str> = lines
+        .map(|line| {
+            let cols: Vec<&str> = line.split_whitespace().collect();
+            assert_eq!(cols.len(), headers.len(), "{out}");
+            (cols[offer_col], cols[lessons_col])
+        })
+        .collect();
+    assert_eq!(human_lessons.len(), 2, "{out}");
+    assert_eq!(human_lessons["acc/m1/a1"], "2", "{out}");
+    assert_eq!(human_lessons["acc/m2/a2"], "1", "{out}");
 
     // Suggest picks the same winner (cheapest proven).
     let (ok, out, err) = run(&[

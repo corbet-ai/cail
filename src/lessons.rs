@@ -36,31 +36,6 @@ pub struct Lesson {
     pub ts: u64,
 }
 
-impl Lesson {
-    /// Build a validated lesson. `ts` is Unix seconds supplied by the caller.
-    pub fn new(
-        kind: &str,
-        tier: &str,
-        offer: &str,
-        lesson: &str,
-        by: &str,
-        order_id: &str,
-        ts: u64,
-    ) -> Result<Self> {
-        let lesson = Self {
-            kind: kind.to_owned(),
-            tier: tier.to_owned(),
-            offer: offer.to_owned(),
-            lesson: lesson.to_owned(),
-            by: by.to_owned(),
-            order_id: order_id.to_owned(),
-            ts,
-        };
-        validate(&lesson)?;
-        Ok(lesson)
-    }
-}
-
 /// Validate one lesson, naming the offending field in every error.
 pub fn validate(lesson: &Lesson) -> Result<()> {
     if lesson.kind.trim().is_empty() {
@@ -153,12 +128,28 @@ mod tests {
         let path = dir.path().join("deep/lessons.jsonl");
         append(
             &path,
-            &Lesson::new("act", "fast", "acc/m1", "check scope", "r1", "", 7).unwrap(),
+            &Lesson {
+                kind: "act".into(),
+                tier: "fast".into(),
+                offer: "acc/m1".into(),
+                lesson: "check scope".into(),
+                by: "r1".into(),
+                order_id: String::new(),
+                ts: 7,
+            },
         )
         .unwrap();
         append(
             &path,
-            &Lesson::new("act", "", "acc/m2/a2", "log first", "r2", "o-9", 8).unwrap(),
+            &Lesson {
+                kind: "act".into(),
+                tier: String::new(),
+                offer: "acc/m2/a2".into(),
+                lesson: "log first".into(),
+                by: "r2".into(),
+                order_id: "o-9".into(),
+                ts: 8,
+            },
         )
         .unwrap();
         let text = std::fs::read_to_string(&path).unwrap();
@@ -191,29 +182,29 @@ mod tests {
     #[test]
     fn validation_rejects_each_bad_field_naming_it() {
         // Empty kind.
-        let err = Lesson::new("  ", "", "acc/m1", "text", "r", "", 1).unwrap_err();
+        let err = validate(&lesson("  ", "acc/m1", "text", "r")).unwrap_err();
         assert!(format!("{err:#}").contains("kind"), "{err:#}");
         // Offer with an empty segment.
-        let err = Lesson::new("act", "", "a//c", "text", "r", "", 1).unwrap_err();
+        let err = validate(&lesson("act", "a//c", "text", "r")).unwrap_err();
         assert!(format!("{err:#}").contains("offer"), "{err:#}");
         // Offer with a single segment.
-        let err = Lesson::new("act", "", "noslash", "text", "r", "", 1).unwrap_err();
+        let err = validate(&lesson("act", "noslash", "text", "r")).unwrap_err();
         assert!(format!("{err:#}").contains("offer"), "{err:#}");
         // Offer with too many segments and with an empty first segment.
-        assert!(Lesson::new("act", "", "a/b/c/d", "text", "r", "", 1).is_err());
-        assert!(Lesson::new("act", "", "/m1", "text", "r", "", 1).is_err());
-        assert!(Lesson::new("act", "", "acc/", "text", "r", "", 1).is_err());
+        assert!(validate(&lesson("act", "a/b/c/d", "text", "r")).is_err());
+        assert!(validate(&lesson("act", "/m1", "text", "r")).is_err());
+        assert!(validate(&lesson("act", "acc/", "text", "r")).is_err());
         // Empty lesson.
-        let err = Lesson::new("act", "", "acc/m1", "  ", "r", "", 1).unwrap_err();
+        let err = validate(&lesson("act", "acc/m1", "  ", "r")).unwrap_err();
         assert!(format!("{err:#}").contains("lesson"), "{err:#}");
         // Lesson over the character limit (and exactly at it passes).
         let too_long = "x".repeat(MAX_LESSON_CHARS + 1);
-        let err = Lesson::new("act", "", "acc/m1", &too_long, "r", "", 1).unwrap_err();
+        let err = validate(&lesson("act", "acc/m1", &too_long, "r")).unwrap_err();
         assert!(format!("{err:#}").contains("lesson"), "{err:#}");
         let at_limit = "x".repeat(MAX_LESSON_CHARS);
-        assert!(Lesson::new("act", "", "acc/m1", &at_limit, "r", "", 1).is_ok());
+        assert!(validate(&lesson("act", "acc/m1", &at_limit, "r")).is_ok());
         // Empty by.
-        let err = Lesson::new("act", "", "acc/m1", "text", " ", "", 1).unwrap_err();
+        let err = validate(&lesson("act", "acc/m1", "text", " ")).unwrap_err();
         assert!(format!("{err:#}").contains("by"), "{err:#}");
         // append validates too, and writes nothing on failure.
         let dir = tempfile::tempdir().unwrap();
@@ -278,7 +269,7 @@ mod tests {
     #[test]
     fn validation_rejects_whitespace_only_offer_segments() {
         for bad_offer in [" / ", "acc/ ", " /m1", "a/ /c"] {
-            let err = Lesson::new("act", "", bad_offer, "text", "r", "", 1)
+            let err = validate(&lesson("act", bad_offer, "text", "r"))
                 .expect_err(&format!("{bad_offer:?} should be rejected"));
             assert!(
                 format!("{err:#}").contains("offer"),
